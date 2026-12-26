@@ -4,6 +4,12 @@
 
 > 当前仓库是可行性评估和实现设计，尚无可安装的 APK。下文的时间、流量和候选数量是原型建议值。截图摘录之外的示例来自计算与离线模拟，真机验证见文末。
 
+## 界面设计规范
+
+所有界面、组件、图表、交互状态和后续改版均遵循 [Apple Design Skill](https://github.com/dickwu/apple-design-skill) 和本项目的 [Android 设计规范](DESIGN.md)。设计与评审流程见 [AGENTS.md](AGENTS.md)。参考测速截图用来确定指标，界面按项目规范设计。
+
+设计指南已作为 Git 子模块固定版本，仅供设计和评审使用。首次克隆时可加 `--recurse-submodules`，已有工作副本可运行 `git submodule update --init -- .design-rules`。
+
 ## 先看一组结果
 
 参考截图中，两条线路的 TLS 指标只差 **14 ms**，平均下载读数却相差 **7.94 倍**。截图底部还列出了测速后端和线路。用户在家里用 Wi-Fi 或在路上用移动网络，都可能得到另一份排名。
