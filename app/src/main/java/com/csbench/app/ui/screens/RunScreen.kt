@@ -4,10 +4,18 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.TextButton
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -28,9 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.csbench.app.bench.BenchViewModel
 import com.csbench.app.bench.Format
-import com.csbench.app.bench.LiveInfo
 import com.csbench.app.bench.Phase
-import com.csbench.app.data.Stage
 import com.csbench.app.data.DownloadResult
 import com.csbench.app.ui.components.PrimaryButton
 import com.csbench.app.ui.components.RowKV
@@ -47,174 +53,178 @@ private enum class SortMode(val label: String) {
 }
 
 /** 进度 + 结果列表 + 候选选择 + 暂停闸门。 */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun RunScreen(
     vm: BenchViewModel,
     onOpenDetail: (Int) -> Unit,
     onOpenSettings: () -> Unit,
+    onBack: () -> Unit,
 ) {
     val st by vm.state.collectAsState()
-    var sort by remember { mutableStateOf(SortMode.SUB) }
-
+    var sort by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(SortMode.SUB) }
+    val phase = st.phase
+    val active = phase is Phase.Running || phase is Phase.Paused
+    val order = if (active) SortMode.SUB else sort
+    val entries = remember(st.results, order) { sortedEntries(st, order) }
+    val commonMax = remember(entries) {
+        entries.maxOfOrNull { (_, r) -> bestDownload(r.quick, r.sustain)?.peakBytesPerSec ?: 0L } ?: 0L
+    }
     Column(Modifier.fillMaxSize()) {
-        Column(Modifier.padding(horizontal = 16.dp)) {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    when (val p = st.phase) {
-                        is Phase.Running -> "${p.stage.label} · ${p.done}/${p.total}"
-                        else -> "测速结果"
-                    },
-                    style = MaterialTheme.typography.displaySmall,
-                    modifier = Modifier.padding(vertical = 16.dp),
-                )
-                androidx.compose.material3.TextButton(onClick = onOpenSettings) {
-                    Text("设置")
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (phase is Phase.Finished) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回选择节点")
                 }
             }
-
-            when (val p = st.phase) {
-                is Phase.Running -> RunningCard(vm, p)
-                is Phase.Paused -> PausedCard(vm, p)
-                is Phase.ChooseNext -> ChooseNextCard(vm, p)
-                is Phase.Finished -> FinishedCard(vm, p)
-                else -> {}
+            Text(
+                when (phase) {
+                    is Phase.Running -> "测速中"
+                    is Phase.Paused -> "已暂停"
+                    is Phase.ChooseNext -> "选择复测节点"
+                    else -> "测速结果"
+                },
+                style = MaterialTheme.typography.displaySmall,
+                modifier = Modifier.weight(1f),
+            )
+            if (active) WarnTextButton("停止测试", onClick = vm::stopRun)
+            if (phase is Phase.Finished) {
+                IconButton(onClick = onOpenSettings) {
+                    Icon(Icons.Default.Settings, contentDescription = "设置")
+                }
             }
         }
-
-        // 结果列表（进行中持续追加，位置稳定）
-        val entries = remember(st.results, sort) { sortedEntries(st, sort) }
-        if (entries.isNotEmpty()) {
-            Row(
-                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                SortMode.entries.forEach { m ->
-                    FilterChip(
-                        selected = sort == m,
-                        onClick = { sort = m },
-                        label = { Text(m.label) },
-                    )
+        if (phase is Phase.ChooseNext) {
+            ChooseNextCard(vm, phase)
+        } else LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                start = 16.dp, end = 16.dp, bottom = 32.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                when (phase) {
+                    is Phase.Running -> RunningCard(vm, phase)
+                    is Phase.Paused -> PausedCard(vm, phase)
+                    is Phase.Finished -> FinishedCard(vm, phase)
+                    else -> Unit
                 }
             }
-            val commonMax = entries.mapNotNull { (idx, _) ->
-                st.results[idx]?.let { bestDownload(it.quick, it.sustain) }
-            }.flatMap { it.perSecond }.maxOrNull() ?: 1L
-            LazyColumn(
-                Modifier.fillMaxSize(),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                    start = 16.dp, end = 16.dp, bottom = 32.dp,
-                ),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                itemsIndexed(entries, key = { _, (idx, _) -> idx }) { _, (idx, res) ->
-                    ResultRow(vm, idx, st.nodes.getOrNull(idx)?.meta?.name ?: "#$idx", res, commonMax, onOpenDetail)
+            if (entries.isNotEmpty() && !active) {
+                item {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SortMode.entries.forEach { m ->
+                            FilterChip(selected = sort == m, onClick = { sort = m }, label = { Text(m.label) })
+                        }
+                    }
                 }
             }
-        } else {
-            Spacer(Modifier.height(24.dp))
+            itemsIndexed(entries, key = { _, (idx, _) -> idx }) { _, (idx, res) ->
+                ResultRow(vm, idx, st.nodes.getOrNull(idx)?.meta?.name ?: "#$idx", res, commonMax, onOpenDetail)
+            }
         }
     }
 }
 
 @Composable
 private fun RunningCard(vm: BenchViewModel, p: Phase.Running) {
+    val st = vm.state.value
     SectionCard {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(p.currentName.ifEmpty { "并行探测中" }, style = MaterialTheme.typography.headlineMedium)
-            Text(
-                p.live?.phase ?: "",
-                style = MaterialTheme.typography.bodyMedium,
-                color = csColors().textSecondary,
-            )
-        }
+        RowKV(p.stage.label, "${p.done} / ${p.total} 已完成", valueWeight = true)
         LinearProgressIndicator(
             progress = { if (p.total == 0) 0f else p.done.toFloat() / p.total },
             modifier = Modifier.fillMaxWidth(),
         )
+        Text(p.currentName.ifEmpty { "并行探测中" }, style = MaterialTheme.typography.headlineMedium)
         p.live?.let { l ->
-            if (l.bytes > 0 || l.bps > 0) {
-                RowKV("已接收", Format.bytes(l.bytes))
-                RowKV("当前速度", Format.speed(l.bps.toDouble(), stUnit(vm)))
-            }
+            RowKV(l.phase, Format.bytes(l.bytes))
+            if (l.bps > 0) RowKV("平均速度", Format.speed(l.bps.toDouble(), st.settings.unitMbps))
         }
-        RowKV("本轮用量", Format.bytes(vm.state.value.totalBytes))
-        WarnTextButton("停止测试", modifier = Modifier.fillMaxWidth(), onClick = { vm.stopRun() })
+        RowKV("本轮用量", "${Format.bytes(st.totalBytes + (p.live?.bytes ?: 0))} / ${st.settings.budgetMb} MB")
     }
 }
 
 @Composable
 private fun PausedCard(vm: BenchViewModel, p: Phase.Paused) {
+    val st = vm.state.value
     SectionCard {
-        Text("已暂停", style = MaterialTheme.typography.headlineMedium, color = csColors().warn)
         Text(p.reason, style = MaterialTheme.typography.bodyLarge)
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            PrimaryButton("继续", onClick = { vm.resumeRun() })
-            WarnTextButton("停止测试", onClick = { vm.stopRun() })
-        }
+        RowKV("网络", st.netName.ifEmpty { "未连接" })
+        if (st.vpnActive) Text("已有 VPN，可能与所选节点叠加。", color = csColors().warn)
+        if (st.metered) Text("当前是计费网络，继续将消耗流量。", color = csColors().warn)
+        RowKV("本轮用量", "${Format.bytes(st.totalBytes)} / ${st.settings.budgetMb} MB")
+        PrimaryButton("继续", modifier = Modifier.fillMaxWidth(), onClick = vm::resumeRun)
     }
 }
 
 @Composable
 private fun ChooseNextCard(vm: BenchViewModel, p: Phase.ChooseNext) {
     val st by vm.state.collectAsState()
-    var sustain by remember { mutableStateOf(p.sustainDefault.toSet()) }
-    var video by remember { mutableStateOf(p.videoDefault.toSet()) }
+    var sustain by remember(p) { mutableStateOf(p.sustainDefault.toSet()) }
+    var video by remember(p) { mutableStateOf(p.videoDefault.toSet()) }
     val candidates = vm.rankedByQuick()
-
-    SectionCard {
-        Text("选择候选", style = MaterialTheme.typography.headlineMedium)
-        Text(
-            "持续下载默认前 3 名，视频复测默认 2 个。可自由增删。",
-            style = MaterialTheme.typography.bodyMedium,
-            color = csColors().textSecondary,
-        )
-        Text("持续下载（单连接 9 秒）", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-        candidates.forEach { idx ->
-            CandidateRow(st.nodes.getOrNull(idx)?.meta?.name ?: "#$idx", sustain.contains(idx)) {
-                sustain = if (it) sustain + idx else sustain - idx
+    val amount = sustain.size * 64 + video.size * 80
+    val left = (st.budgetBytes - st.totalBytes).coerceAtLeast(0)
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        item {
+            SectionCard {
+                RowKV("本轮剩余", Format.bytes(left))
+                if (amount * 1_000_000L > left) {
+                    Text("所选项目最多需要 $amount MB，预算用尽将提前停止。", color = csColors().warn)
+                }
+                PrimaryButton(
+                    "开始复测 · 最多 ${Format.bytes(minOf(amount * 1_000_000L, left))}",
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = amount > 0 && left > 0,
+                    onClick = { vm.continueStages(sustain, video) },
+                )
+                TextButton(onClick = vm::finishSelection, modifier = Modifier.fillMaxWidth()) { Text("仅查看快测结果") }
             }
         }
-        Text("视频复测（${st.settings.videoBitrateLabel} · 30 秒样片）", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-        candidates.forEach { idx ->
-            CandidateRow(st.nodes.getOrNull(idx)?.meta?.name ?: "#$idx", video.contains(idx)) {
-                video = if (it) video + idx else video - idx
+        if (st.plan.runSustained) {
+            item { Text("持续下载 · 每节点最多 64 MB", style = MaterialTheme.typography.bodyLarge) }
+            itemsIndexed(candidates, key = { _, idx -> "download$idx" }) { _, idx ->
+                CandidateRow(vm, idx, idx in sustain) { sustain = if (it) sustain + idx else sustain - idx }
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            PrimaryButton(
-                "开始下载与视频复测",
-                enabled = sustain.isNotEmpty() || video.isNotEmpty(),
-                onClick = { vm.continueStages(sustain, video) },
-            )
-            WarnTextButton("结束本轮", onClick = { vm.stopRun() })
+        if (st.plan.runVideo) {
+            item { Text("视频复测 · 目标 ${st.settings.videoBitrateLabel} · 每节点最多 80 MB", style = MaterialTheme.typography.bodyLarge) }
+            itemsIndexed(candidates, key = { _, idx -> "video$idx" }) { _, idx ->
+                CandidateRow(vm, idx, idx in video) { video = if (it) video + idx else video - idx }
+            }
         }
     }
 }
 
 @Composable
-private fun CandidateRow(name: String, checked: Boolean, onCheck: (Boolean) -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clickable { onCheck(!checked) },
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Checkbox(checked = checked, onCheckedChange = onCheck)
-        Text(name, style = MaterialTheme.typography.bodyLarge)
+private fun CandidateRow(vm: BenchViewModel, idx: Int, checked: Boolean, onCheck: (Boolean) -> Unit) {
+    val st = vm.state.value
+    SectionCard {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(checked, role = Role.Checkbox, onValueChange = onCheck),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Checkbox(checked = checked, onCheckedChange = null, modifier = Modifier.padding(end = 12.dp))
+            Column {
+                Text(st.nodes[idx].meta.name, style = MaterialTheme.typography.bodyLarge)
+                Text(speedLabel(st.results.getValue(idx), vm), color = csColors().textSecondary)
+            }
+        }
     }
 }
 
 @Composable
 private fun FinishedCard(vm: BenchViewModel, p: Phase.Finished) {
     SectionCard {
-        Text("本轮完成", style = MaterialTheme.typography.headlineMedium)
+        Text(if (p.summary == null) "本轮完成" else "本轮概览", style = MaterialTheme.typography.headlineMedium)
         p.summary?.let {
             Text(it, style = MaterialTheme.typography.bodyLarge, color = csColors().textSecondary)
         }
@@ -236,9 +246,8 @@ private fun ResultRow(
     val dl = bestDownload(res.quick, res.sustain)
     SectionCard {
         Column(
-            Modifier
-                .fillMaxWidth()
-                .clickable { onOpenDetail(idx) },
+            Modifier.fillMaxWidth()
+                .clickable(enabled = vm.state.value.phase is Phase.Finished) { onOpenDetail(idx) },
         ) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -279,9 +288,11 @@ private fun ResultRow(
                     append("可用性 ${Format.pct(lat.availability)}")
                     lat.medTtfb?.let { append(" · TTFB $it ms") }
                 }
-                if (res.video?.aborted != null) append(" · 视频未完成：${res.video!!.aborted}")
+                if (dl != null) append(if (dl === res.sustain) " · 持续下载" else " · 快测")
+                if (res.video?.aborted != null) append(" · ${res.video.aborted}")
                 else if (res.sim != null && res.video != null && !res.video.finished) append(" · 视频未完成")
-                if (dl?.tooShort == true && res.sustain === dl) append(" · 样本太短")
+                if (res.sustain?.tooShort == true) append(" · 持续样本不足")
+                if (dl == null && res.quick != null) append(" · 快测无有效数据")
                 if (lat != null && lat.okCount == 0) append(" · 延迟全失败")
             }
             if (sub.isNotEmpty()) {
@@ -300,16 +311,19 @@ private fun speedLabel(res: com.csbench.app.data.NodeResults, vm: BenchViewModel
 }
 
 private fun videoLabel(res: com.csbench.app.data.NodeResults): String {
-    val sim = res.sim ?: return if (res.video == null) "" else "已测"
+    val h = res.video ?: return "视频未测"
+    val sim = res.sim ?: return "视频未完成"
+    if (!h.finished) return "视频未完成"
+    val bitrate = if (h.variantBw > 0) String.format(Locale.US,"%.1f Mbps · ", h.variantBw / 1e6) else ""
     return when {
         !sim.started -> "未开播"
-        else -> String.format(Locale.US, "模拟卡顿 %.1f 秒", sim.stallSec)
+        else -> bitrate + String.format(Locale.US, "模拟卡顿 %.1f 秒", sim.stallSec)
     }
 }
 
 /** 首选持续下载的读数；否则用快测。 */
 internal fun bestDownload(quick: DownloadResult?, sustain: DownloadResult?): DownloadResult? =
-    sustain?.takeIf { it.perSecond.isNotEmpty() } ?: quick
+    sustain?.takeIf { !it.tooShort && it.avgMBs != null } ?: quick?.takeIf { it.avgMBs != null }
 
 /** 排序：订阅顺序 / 按下载均速 / 视频体验（卡顿↑，等待↑，均速↓）。未完成分组在后。 */
 private fun sortedEntries(
@@ -323,7 +337,7 @@ private fun sortedEntries(
         SortMode.SUB -> all.sortedBy { it.first }
         SortMode.DOWNLOAD -> all.sortedByDescending { bestDownload(it.second.quick, it.second.sustain)?.avgMBs ?: -1.0 }
         SortMode.VIDEO -> {
-            val (done, rest) = all.partition { it.second.sim != null && it.second.video?.aborted == null }
+            val (done, rest) = all.partition { it.second.sim?.started == true && it.second.video?.finished == true }
             val sortedDone = done.sortedWith(
                 compareBy<Pair<Int, com.csbench.app.data.NodeResults>> { it.second.sim!!.stallSec }
                     .thenBy { it.second.sim!!.startupWaitSec ?: Double.MAX_VALUE }

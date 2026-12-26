@@ -1,6 +1,9 @@
 package com.csbench.app.ui.screens
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -25,8 +28,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.csbench.app.bench.BenchViewModel
@@ -38,6 +39,7 @@ import com.csbench.app.ui.components.SectionCard
 import com.csbench.app.ui.theme.csColors
 
 /** 导入后：节点选择与模式。开始前显示已选数量、网络、档位和预计流量。 */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun SelectScreen(
     vm: BenchViewModel,
@@ -48,6 +50,10 @@ fun SelectScreen(
     val testable = st.nodes.filter { it.meta.supported }
     val skipped = st.nodes.filter { !it.meta.supported }
     val selectedCount = st.selectedTestable.size
+
+    val estimate = selectedCount * 4 +
+        (if (st.plan.runSustained) minOf(3, selectedCount) * 64 else 0) +
+        (if (st.plan.runVideo) minOf(2, selectedCount) * 80 else 0)
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -65,7 +71,7 @@ fun SelectScreen(
         }
 
         LazyColumn(
-            Modifier.fillMaxSize(),
+            Modifier.weight(1f),
             contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {
@@ -96,7 +102,7 @@ fun SelectScreen(
                         Column(Modifier.weight(1f)) {
                             Text("持续下载", style = MaterialTheme.typography.bodyLarge)
                             Text(
-                                "快测前 3 名各测 9 秒（预热 1 秒丢弃），约 192 MB",
+                                "默认前 3 名。每节点最多 64 MB，包含 1 秒预热。",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = csColors().textSecondary,
                             )
@@ -114,7 +120,7 @@ fun SelectScreen(
                         Column(Modifier.weight(1f)) {
                             Text("视频复测", style = MaterialTheme.typography.bodyLarge)
                             Text(
-                                "默认 2 个候选下载同一档 30 秒 HLS 样片",
+                                "默认前 2 名。每节点下载约 30 秒视频，最多 80 MB。",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = csColors().textSecondary,
                             )
@@ -126,7 +132,7 @@ fun SelectScreen(
                     }
                     if (st.plan.runVideo) {
                         Text("目标码率", style = MaterialTheme.typography.bodyLarge)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf(5_000, 10_000, 20_000).forEach { kbps ->
                                 FilterChip(
                                     selected = st.settings.videoBitrateKbps == kbps,
@@ -139,7 +145,8 @@ fun SelectScreen(
                         }
                     }
                     RowKV("网络", st.netName.ifEmpty { "未知" })
-                    RowKV("流量预算", "${st.settings.budgetMb} MB（设置中可调）")
+                    RowKV("快测上限", "每节点 4 MB")
+                    RowKV("整轮预算", "${st.settings.budgetMb} MB（设置中可调）")
                     if (st.vpnActive) {
                         Text(
                             "检测到已有 VPN，可能与代理叠加，开始前请确认",
@@ -149,7 +156,7 @@ fun SelectScreen(
                     }
                     if (st.metered) {
                         Text(
-                            "当前是计费网络，大流量阶段开始前会再次确认",
+                            "当前是计费网络，开始前会再次确认",
                             style = MaterialTheme.typography.bodyMedium,
                             color = csColors().textSecondary,
                         )
@@ -169,16 +176,14 @@ fun SelectScreen(
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clickable { vm.toggleNode(n.meta.index) }
-                            .semantics {
-                                contentDescription = "${n.meta.name}，${n.meta.proto}，" +
-                                    if (n.selected) "已选择" else "未选择"
-                            },
+                            .heightIn(min = 48.dp)
+                            .toggleable(n.selected, role = Role.Checkbox) { vm.toggleNode(n.meta.index) },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Checkbox(
                             checked = n.selected,
-                            onCheckedChange = { vm.toggleNode(n.meta.index) },
+                            onCheckedChange = null,
+                            modifier = Modifier.padding(end = 12.dp),
                         )
                         Column(Modifier.weight(1f)) {
                             Text(
@@ -219,18 +224,24 @@ fun SelectScreen(
                 }
             }
 
-            item {
-                PrimaryButton(
-                    if (st.plan.runSustained || st.plan.runVideo) "开始快测（后续可选下载/视频）" else "开始快测",
-                    enabled = selectedCount > 0,
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = {
-                        vm.startQuickRun()
-                        onStarted()
-                    },
-                )
-                Spacer(Modifier.height(32.dp))
-            }
+            item { Spacer(Modifier.height(8.dp)) }
+        }
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Text(
+                "已选 $selectedCount 个 · 按当前方案最多 ${minOf(estimate, st.settings.budgetMb)} MB",
+                style = MaterialTheme.typography.bodyMedium,
+                color = csColors().textSecondary,
+            )
+            Spacer(Modifier.height(8.dp))
+            PrimaryButton(
+                "开始快测",
+                enabled = selectedCount > 0,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    vm.startQuickRun()
+                    onStarted()
+                },
+            )
         }
     }
 }

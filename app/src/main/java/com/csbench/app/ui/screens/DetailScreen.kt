@@ -1,7 +1,10 @@
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+
 package com.csbench.app.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -78,7 +81,7 @@ fun DetailScreen(
                     if (lat == null) {
                         Text("未测", style = MaterialTheme.typography.bodyLarge, color = c.textSecondary)
                     } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             KeyReading(Format.pct(lat.availability), "可用性 ${lat.okCount}/${lat.attempts}")
                             KeyReading(Format.ms(lat.medTls), "TLS 握手中位")
                             KeyReading(Format.ms(lat.medTtfb), "HTTPS 首字节中位")
@@ -121,17 +124,17 @@ fun DetailScreen(
             // 视频
             item {
                 SectionCard {
-                    Text("视频复测（同档 ${st.settings.videoBitrateLabel}）", style = MaterialTheme.typography.headlineMedium)
+                    Text("视频复测（实测）", style = MaterialTheme.typography.headlineMedium)
                     val h = res?.video
                     if (h == null) {
                         Text("未测", style = MaterialTheme.typography.bodyLarge, color = c.textSecondary)
                     } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             KeyReading(
                                 h.segThroughputMbps?.let { String.format(Locale.US, "%.1f Mbps", it) } ?: "—",
                                 "分片有效吞吐（实测）",
                             )
-                            KeyReading(Format.bytes(h.bytesTotal), "共 ${h.segments.size} 片 / ${h.mediaSec} 秒媒体")
+                            KeyReading(Format.bytes(h.bytesTotal), "共 ${h.segments.size} 片 / ${Format.sec1(h.mediaSec)}媒体")
                         }
                         RowKV("清单读取", Format.ms(h.manifestMs))
                         if (h.variantBw > 0) RowKV("选定变体标称", "${h.variantBw / 1000} kbps")
@@ -145,7 +148,7 @@ fun DetailScreen(
                                         val ratio = if (s.extinfSec > 0) s.dlSec / s.extinfSec else 0.0
                                         append(" · 耗时/时长 ${String.format(Locale.US, "%.2f", ratio)}")
                                     } else {
-                                        append("失败${s.status?.let { " · HTTP $it" } ?: ""}${s.err?.let { " · $it" } ?: ""}")
+                                        append("失败${s.status.takeIf { it > 0 }?.let { " · HTTP $it" } ?: ""}${s.err?.let { " · $it" } ?: ""}")
                                     }
                                 },
                                 style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
@@ -155,8 +158,8 @@ fun DetailScreen(
                         h.aborted?.let {
                             Text("未完成：$it", style = MaterialTheme.typography.bodyLarge, color = c.warn)
                         }
-                        SecondaryButton("重测视频", onClick = { vm.retryNodeStage(idx, Stage.VIDEO) })
                     }
+                    SecondaryButton("测试视频 · 目标 ${st.settings.videoBitrateLabel}", onClick = { vm.retryNodeStage(idx, Stage.VIDEO) })
                 }
             }
 
@@ -166,9 +169,9 @@ fun DetailScreen(
                     Text("缓冲模拟（模拟值）", style = MaterialTheme.typography.headlineMedium)
                     val sim = res?.sim
                     if (sim == null) {
-                        Text("未测", style = MaterialTheme.typography.bodyLarge, color = c.textSecondary)
+                        Text(if (res?.video == null) "未测" else "样片未完成，无法估算卡顿", style = MaterialTheme.typography.bodyLarge, color = c.textSecondary)
                     } else {
-                        Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             KeyReading(Format.sec1(sim.startupWaitSec), "模拟开播等待")
                             KeyReading(
                                 String.format(Locale.US, "%.1f 秒 / %d 次", sim.stallSec, sim.stallCount),
@@ -203,50 +206,57 @@ private fun DownloadBlock(
     val c = csColors()
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-        if (d == null) {
-            Text("未测", style = MaterialTheme.typography.bodyLarge, color = c.textSecondary)
-            return@Column
+        when {
+            d == null -> SecondaryButton("补测${stage.label}", onClick = { vm.retryNodeStage(idx, stage) })
+            d.invalid != null || d.err != null || d.cancelled -> {
+                Text(d.invalid ?: d.err ?: "已停止", style = MaterialTheme.typography.bodyLarge, color = c.warn)
+                SecondaryButton("重试", onClick = { vm.retryNodeStage(idx, stage) })
+            }
+            else -> DownloadReadings(d, warmupMs, vm, idx, stage)
         }
-        if (d.invalid != null) {
-            Text("样本无效：${d.invalid}", style = MaterialTheme.typography.bodyLarge, color = c.warn)
-            return@Column
-        }
-        if (d.err != null && d.perSecond.isEmpty()) {
-            Text("失败：${d.err}", style = MaterialTheme.typography.bodyLarge, color = c.warn)
-            SecondaryButton("重试", onClick = { vm.retryNodeStage(idx, stage) })
-            return@Column
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-            KeyReading(
-                Format.speed(d.avgMBs?.times(1_000_000.0), vm.state.value.settings.unitMbps),
-                "平均速度",
-            )
-            KeyReading(
-                Format.speed(d.peakBytesPerSec?.toDouble(), vm.state.value.settings.unitMbps),
-                "峰值（完整窗口）",
-            )
-            KeyReading(Format.bytes(d.windowBytes), "有效窗口字节")
-        }
-        RowKV("首字节", Format.ms(d.firstByteMs))
-        RowKV("有效窗口时长", String.format(Locale.US, "%.2f 秒", d.windowElapsedMs / 1000.0))
-        if (warmupMs > 0) RowKV("预热丢弃", "${Format.bytes(d.warmupBytes)}（计入流量）")
-        if (d.cancelled) Text("已中断", color = c.warn, style = MaterialTheme.typography.bodyLarge)
-        if (warmupMs > 0 && d.tooShort) {
-            Text(
-                "样本太短：预热后不足 3 个完整窗口，不参加持续下载排名",
-                style = MaterialTheme.typography.bodyLarge,
-                color = c.warn,
-            )
-        }
-        val max = (d.perSecond.maxOrNull() ?: 1L).coerceAtLeast(1L)
-        SpeedSparkline(perSecond = d.perSecond, maxY = max, modifier = Modifier.fillMaxWidth().height(48.dp))
-        Text(
-            "逐秒（MB/s）：" + d.perSecond.joinToString(" ") {
-                String.format(Locale.US, "%.1f", it / 1_000_000.0)
-            },
-            style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
-            color = c.textSecondary,
-        )
-        SecondaryButton("重测", onClick = { vm.retryNodeStage(idx, stage) })
     }
+}
+
+@Composable
+private fun DownloadReadings(
+    d: com.csbench.app.data.DownloadResult,
+    warmupMs: Long,
+    vm: BenchViewModel,
+    idx: Int,
+    stage: Stage,
+) {
+    val c = csColors()
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        KeyReading(
+            Format.speed(d.avgMBs?.times(1_000_000.0), vm.state.value.settings.unitMbps),
+            "平均速度",
+        )
+        KeyReading(
+            Format.speed(d.peakBytesPerSec?.toDouble(), vm.state.value.settings.unitMbps),
+            "峰值（完整窗口）",
+        )
+        KeyReading(Format.bytes(d.windowBytes), "有效窗口字节")
+    }
+    RowKV("首字节", Format.ms(d.firstByteMs))
+    RowKV("有效窗口时长", String.format(Locale.US, "%.2f 秒", d.windowElapsedMs / 1000.0))
+    if (warmupMs > 0) RowKV("预热丢弃", "${Format.bytes(d.warmupBytes)}（计入流量）")
+    if (warmupMs > 0 && d.tooShort) {
+        Text(
+            "样本太短：预热后不足 3 个完整窗口，不参加持续下载排名",
+            style = MaterialTheme.typography.bodyLarge,
+            color = c.warn,
+        )
+    }
+    val max = (d.perSecond.maxOrNull() ?: 1L).coerceAtLeast(1L)
+    SpeedSparkline(perSecond = d.perSecond, maxY = max, modifier = Modifier.fillMaxWidth().height(48.dp))
+    val inMbps = vm.state.value.settings.unitMbps
+    Text(
+        if (d.perSecond.isEmpty()) "不足 1 秒，无完整的逐秒样本"
+        else "逐秒（${if (inMbps) "Mbps" else "MB/s"}） " + d.perSecond.joinToString(" ") {
+            String.format(Locale.US, "%.1f", it * (if (inMbps) 8.0 else 1.0) / 1_000_000.0)
+        },
+        style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+        color = c.textSecondary,
+    )
+    SecondaryButton("重测", onClick = { vm.retryNodeStage(idx, stage) })
 }

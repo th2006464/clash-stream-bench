@@ -84,8 +84,10 @@ fun CsBenchTheme(content: @Composable () -> Unit) {
             onPrimary = GroupBgDark,
             onBackground = TextPrimaryDark,
             onSurface = TextPrimaryDark,
+            secondaryContainer = AccentDark,
+            onSecondaryContainer = GroupBgDark,
             secondary = TextSecondaryDark,
-            onSecondary = TextSecondaryDark,
+            onSecondary = GroupBgDark,
             error = WarnDark,
             outline = Color(0xFF38383A),
             surfaceVariant = Color(0xFF2C2C2E),
@@ -99,8 +101,10 @@ fun CsBenchTheme(content: @Composable () -> Unit) {
             onPrimary = GroupBgLight,
             onBackground = TextPrimaryLight,
             onSurface = TextPrimaryLight,
+            secondaryContainer = AccentLight,
+            onSecondaryContainer = GroupBgLight,
             secondary = TextSecondaryLight,
-            onSecondary = TextSecondaryLight,
+            onSecondary = GroupBgLight,
             error = WarnLight,
             outline = Color(0xFFE5E5EA),
             surfaceVariant = Color(0xFFF2F2F7),
@@ -111,6 +115,7 @@ fun CsBenchTheme(content: @Composable () -> Unit) {
         colorScheme = scheme,
         typography = CsType,
         shapes = CsShapes,
-        content = content,
-    )
+    ) {
+        androidx.compose.material3.Surface(color = scheme.background, content = content)
+    }
 }

@@ -1,6 +1,6 @@
 # 构建说明
 
-本仓库按 [README.md](README.md) 的设计实现了一个可安装的原型 APK（v0.1.0）。
+本仓库按 [README.md](README.md) 的设计实现了可安装的 Android APK。
 
 ## 一键构建
 
@@ -10,11 +10,14 @@
 
 产物：`app/build/outputs/apk/debug/app-debug.apk`（仅 `arm64-v8a`，见 README「先做 arm64 真机验证」）。
 
-依赖：Go 1.23+、`gomobile`、JDK 17、Android SDK（platform-34、build-tools 34）与 NDK 26.x。
+使用 Go 1.26 或更高版本、`gomobile`、`gobind`、JDK 17、Android SDK（platform-34、build-tools 34）与 NDK 26.1.10909125。可用 `JAVA_HOME`、`ANDROID_HOME` 和 `ANDROID_NDK_HOME` 覆盖脚本中的 macOS 默认路径。
 
 ```bash
-brew install go
-go install golang.org/x/mobile/cmd/gomobile@latest && gomobile init
+mobile=$(cd bridge/go && go list -m -f '{{.Version}}' golang.org/x/mobile)
+go install "golang.org/x/mobile/cmd/gomobile@$mobile"
+go install "golang.org/x/mobile/cmd/gobind@$mobile"
+export PATH="$(go env GOPATH)/bin:$PATH"
+gomobile init
 ```
 
 ## 结构
@@ -23,7 +26,7 @@ go install golang.org/x/mobile/cmd/gomobile@latest && gomobile init
 | --- | --- |
 | `bridge/go/` | Go 桥接层：mihomo v1.19.36 解析 Clash YAML proxies、按节点拨号、HTTPS 延迟 / 单连接下载 / HLS 逐片测量。`go test ./...` 含导入白名单与地址校验测试 |
 | `app/src/main/java/com/csbench/app/` | Kotlin + Compose：导入、选择、进度、结果、详情、设置；调度器与缓冲模拟在 `bench/` |
-| `app/src/test/` | `BufferSimTest`：回放 README 两组时间序列，验收 0 秒与 3 秒卡顿 |
+| `app/src/test/` | 回放 README 两组时间序列，验证 0 秒与 3 秒卡顿，并检查预算、候选阶段、中位数、样本有效性与分块解码 |
 
 gomobile 生成 API：`bridge.Session#import_ / runLatency / runDownload / runHls / cancel`，
 进度轮询 `bridge.Progress`。构建 AAR：见 `scripts/build-apk.sh` 第 2 步。
@@ -37,7 +40,18 @@ gomobile 生成 API：`bridge.Session#import_ / runLatency / runDownload / runHl
 - 缓冲模拟伪代码逐行对应：`BufferSim.kt`（纯函数 + 单测）
 - 界面遵循 [DESIGN.md](DESIGN.md)：语义色、32/22/17/14 sp 字级、4 dp 栅格、16 dp 圆角分组、每秒速率图无平滑插值且共用刻度、宽窗口列表+详情并排
 
-## 已知边界（v0.1.0）
+## 验证与发布
+
+脚本会创建 `app/libs` 并执行 Go 检查和 Android 调试版单元测试。可另行运行以下检查。
+
+```bash
+(cd bridge/go && go test -race ./...)
+./gradlew testReleaseUnitTest lintRelease
+```
+
+正式发布前配置本地 `keystore.properties`，字段为 `storeFile`（相对 app 目录）、`storePassword`、`keyAlias` 和 `keyPassword`。签名文件和密码不得入库。使用 `./gradlew assembleRelease` 构建，通过 `apksigner verify --print-certs` 核对证书与上一发布版一致，再测试覆盖安装。
+
+## 已知边界
 
 - 仅 Clash YAML 订阅；Base64 链接列表会提示格式（按 README 首版约定）
 - 默认测试源为 Cloudflare 公共测速端点与 Apple 公开 HLS 示例，可在设置中替换为自有获准源

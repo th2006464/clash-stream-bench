@@ -35,8 +35,8 @@ data class LatencyResult(
     val medTtfb: Long? = okTtfb.sorted().median()
     val availability: Double = if (attempts == 0) 0.0 else okCount.toDouble() / attempts
 
-    private fun <T : Comparable<T>> List<T>.median(): T? =
-        if (isEmpty()) null else this[size / 2]
+    private fun List<Long>.median(): Long? =
+        if (isEmpty()) null else (this[(size - 1) / 2] + this[size / 2]) / 2
 }
 
 /** 单连接下载结果。elapsedMs 从首个正文字节起算（含预热）。 */
@@ -60,14 +60,14 @@ data class DownloadResult(
 
     /** 平均 MB/s（十进制）。无效或无窗口样本返回 null。 */
     val avgMBs: Double?
-        get() = if (invalid != null || windowElapsedMs <= 0 || windowBytes <= 0) null
+        get() = if (cancelled || err != null || invalid != null || windowElapsedMs <= 0 || windowBytes <= 0) null
         else windowBytes / (windowElapsedMs / 1000.0) / 1_000_000.0
 
     /** 峰值 = 完整 1 秒窗口最大值（字节/秒）。 */
-    val peakBytesPerSec: Long? get() = perSecond.maxOrNull()
+    val peakBytesPerSec: Long? get() = perSecond.take((windowElapsedMs / 1000).toInt()).maxOrNull()
 
     /** 预热后不足 3 个完整窗口 → 样本太短。 */
-    val tooShort: Boolean get() = perSecond.size < 3
+    val tooShort: Boolean get() = windowElapsedMs < 3000 || perSecond.size < 3
 }
 
 /** HLS 单分片记录。dlSec = 完整接收耗时（秒）。 */
@@ -91,16 +91,16 @@ data class HlsResult(
     val variantBw: Long,
     val segments: List<SegmentRecord>,
     val bytesTotal: Long,
-    val mediaSec: Long,
+    val mediaSec: Double,
     val aborted: String?,
 ) {
-    private val okSegs = segments.filter { it.ok }
+    private val okSegs = segments.filter { it.ok && it.err == null && it.bytes > 0 && it.doneMs > 0 && it.extinfSec > 0 }
     /** 分片有效吞吐（Mbps）= 完整分片总字节 × 8 ÷ 各片请求耗时之和。 */
     val segThroughputMbps: Double?
         get() = if (okSegs.isEmpty()) null
         else okSegs.sumOf { it.bytes } * 8.0 / okSegs.sumOf { it.dlSec } / 1_000_000.0
 
-    val finished: Boolean get() = aborted == null && segments.isNotEmpty() && segments.all { it.ok }
+    val finished: Boolean get() = aborted == null && mediaSec + 1e-6 >= 30 && okSegs.isNotEmpty() && okSegs.size == segments.size
 }
 
 /** 缓冲模拟结果（模拟部分）。 */
@@ -152,7 +152,7 @@ fun parseLatency(json: String): LatencyResult {
             ok = s.optBoolean("ok"),
             tlsMs = if (s.has("tls_ms") && !s.isNull("tls_ms")) s.optLong("tls_ms") else null,
             ttfbMs = if (s.has("ttfb_ms") && !s.isNull("ttfb_ms")) s.optLong("ttfb_ms") else null,
-            status = if (s.has("status") && !s.isNull("status")) s.optInt("status") else null,
+            status = if (s.has("status") && !s.isNull("status")) s.optInt("status").takeIf { it > 0 } else null,
             err = s.optString("err").ifEmpty { null },
         )
     }
@@ -201,7 +201,7 @@ fun parseHls(json: String): HlsResult {
         variantBw = o.optLong("variant_bw"),
         segments = segs,
         bytesTotal = o.optLong("bytes_total"),
-        mediaSec = o.optLong("media_sec"),
-        aborted = o.optString("aborted").ifEmpty { null },
+        mediaSec = o.optDouble("media_sec", 0.0),
+        aborted = o.optString("aborted").ifEmpty { o.optString("err").ifEmpty { null } },
     )
 }

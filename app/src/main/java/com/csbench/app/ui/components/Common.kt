@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -99,7 +100,7 @@ fun PrimaryButton(
     Button(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.height(52.dp),
+        modifier = modifier.heightIn(min = 52.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = c.accent,
             contentColor = c.groupBg,
@@ -113,7 +114,7 @@ fun SecondaryButton(text: String, modifier: Modifier = Modifier, enabled: Boolea
     OutlinedButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.height(52.dp),
+        modifier = modifier.heightIn(min = 52.dp),
         colors = ButtonDefaults.outlinedButtonColors(
             contentColor = c.accent,
         ),
@@ -124,7 +125,7 @@ fun SecondaryButton(text: String, modifier: Modifier = Modifier, enabled: Boolea
 @Composable
 fun WarnTextButton(text: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val c = csColors()
-    TextButton(onClick = onClick, modifier = modifier.height(48.dp)) {
+    TextButton(onClick = onClick, modifier = modifier.heightIn(min = 48.dp)) {
         Text(text, color = c.warn, style = MaterialTheme.typography.bodyLarge)
     }
 }
@@ -156,8 +157,9 @@ fun SpeedSparkline(
         if (perSecond.isEmpty() || maxY <= 0) return@Canvas
         val n = perSecond.size
         val stepX = size.width / n.coerceAtLeast(1)
-        var x0 = 0f
+        var x0 = 0.5f * stepX
         var y0 = (1f - (perSecond[0].toFloat() / maxY)).coerceIn(0f, 1f) * size.height
+        if (n == 1) drawCircle(color, 3.dp.toPx(), Offset(x0, y0.coerceIn(3.dp.toPx(), size.height - 3.dp.toPx())))
         for (i in 1 until n) {
             val x1 = (i + 0.5f).coerceAtMost(n.toFloat()) * stepX
             val y1 = (1f - (perSecond[i].toFloat() / maxY)).coerceIn(0f, 1f) * size.height

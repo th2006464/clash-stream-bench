@@ -2,7 +2,9 @@ package com.csbench.app.data
 
 import java.net.HttpURLConnection
 import java.net.URL
-import javax.net.ssl.HttpsURLConnection
+import java.net.Proxy
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -20,11 +22,12 @@ object SubscriptionFetcher {
     /** @return 订阅文本与实际收到的字节数。 */
     suspend fun fetch(urlText: String): Result<Pair<String, Long>> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = URL(urlText.trim())
+            val url = runCatching { URL(urlText.trim()) }.getOrNull() ?: error("订阅地址格式无效")
             if (!url.protocol.equals("https", ignoreCase = true)) {
                 throw IllegalArgumentException("订阅链接必须是 HTTPS")
             }
-            val conn = url.openConnection() as HttpURLConnection
+            require(url.host.isNotBlank() && url.userInfo == null) { "订阅地址无效" }
+            val conn = url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
             try {
                 conn.connectTimeout = TIMEOUT_MS
                 conn.readTimeout = TIMEOUT_MS
@@ -38,28 +41,27 @@ object SubscriptionFetcher {
                 if (code != 200) {
                     throw IllegalStateException("订阅拉取失败：HTTP $code")
                 }
-                val input = conn.inputStream
-                val buf = ByteArray(16 * 1024)
-                val sb = StringBuilder()
-                var total = 0L
-                while (true) {
-                    coroutineContext.ensureActive()
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    total += n
-                    if (total > MAX_BYTES) {
-                        throw IllegalStateException("订阅内容超过 ${MAX_BYTES / 1024 / 1024} MB 上限")
-                    }
-                    sb.append(String(buf, 0, n, Charsets.UTF_8))
-                }
-                if (total == 0L) throw IllegalStateException("订阅内容为空")
-                // 去 BOM
-                var text = sb.toString()
-                if (text.startsWith("\uFEFF")) text = text.substring(1)
-                text to total
+                conn.inputStream.use { readSubscription(it) }
+            } catch (_: java.io.IOException) {
+                error("订阅读取失败，请检查地址和网络后重试")
             } finally {
                 conn.disconnect()
             }
         }
+    }
+
+    // 先收齐原始字节，避免中文和 emoji 在网络分块边界被拆成乱码。
+    suspend fun readSubscription(input: InputStream): Pair<String, Long> {
+        val buf = ByteArray(16 * 1024)
+        val out = ByteArrayOutputStream()
+        while (true) {
+            coroutineContext.ensureActive()
+            val n = input.read(buf)
+            if (n < 0) break
+            check(out.size() + n <= MAX_BYTES) { "订阅内容超过 2 MiB 上限" }
+            out.write(buf, 0, n)
+        }
+        check(out.size() > 0) { "订阅内容为空" }
+        return out.toString("UTF-8").removePrefix("\uFEFF") to out.size().toLong()
     }
 }

@@ -14,11 +14,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,8 +32,8 @@ import (
 )
 
 const (
-	maxNodes          = 256
-	maxErrLen         = 200
+	maxNodes = 256
+
 	manifestLimit     = 512 * 1024
 	segFirstByteWait  = 15 * time.Second
 	userAgent         = "csbench/0.1 (+https://github.com/th2006464/clash-stream-bench)"
@@ -59,18 +59,18 @@ type Progress struct {
 	phase atomic.Value // string
 }
 
-func (p *Progress) Bytes() int64    { return atomic.LoadInt64(&p.bytes) }
+func (p *Progress) Bytes() int64     { return atomic.LoadInt64(&p.bytes) }
 func (p *Progress) ElapsedMs() int64 { return atomic.LoadInt64(&p.ms) }
-func (p *Progress) Bps() int64      { return atomic.LoadInt64(&p.bps) }
+func (p *Progress) Bps() int64       { return atomic.LoadInt64(&p.bps) }
 func (p *Progress) Phase() string {
 	v, _ := p.phase.Load().(string)
 	return v
 }
 
-func (p *Progress) addBytes(n int64)          { atomic.AddInt64(&p.bytes, n) }
-func (p *Progress) setElapsed(ms int64)       { atomic.StoreInt64(&p.ms, ms) }
-func (p *Progress) setBps(b int64)            { atomic.StoreInt64(&p.bps, b) }
-func (p *Progress) setPhase(s string)         { p.phase.Store(s) }
+func (p *Progress) addBytes(n int64)    { atomic.AddInt64(&p.bytes, n) }
+func (p *Progress) setElapsed(ms int64) { atomic.StoreInt64(&p.ms, ms) }
+func (p *Progress) setBps(b int64)      { atomic.StoreInt64(&p.bps, b) }
+func (p *Progress) setPhase(s string)   { p.phase.Store(s) }
 
 type node struct {
 	name      string
@@ -89,11 +89,8 @@ type Session struct {
 	closed bool
 }
 
-var initOnce sync.Once
-
 // NewSession 创建会话。多次调用互不共享节点。
 func NewSession() *Session {
-	initOnce.Do(func() {})
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Session{ctx: ctx, cancel: cancel}
 }
@@ -107,14 +104,22 @@ func (s *Session) baseCtx() (context.Context, error) {
 	return s.ctx, nil
 }
 
-// Cancel 取消当前所有在途测量；后续新测量使用新的上下文。
+// Cancel 取消在途测量和排队中的调用，直到调度器恢复。
 func (s *Session) Cancel() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cancel != nil {
 		s.cancel()
 	}
-	s.ctx, s.cancel = context.WithCancel(context.Background())
+}
+
+// Resume 由调度器在新一轮或恢复时调用，不允许排队中的测量自动重启。
+func (s *Session) Resume() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed && s.ctx.Err() != nil {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
+	}
 }
 
 // CloseSession 释放会话。
@@ -125,7 +130,16 @@ func (s *Session) CloseSession() {
 		s.cancel()
 		s.closed = true
 	}
+	closeNodes(s.nodes)
 	s.nodes = nil
+}
+
+func closeNodes(nodes []node) {
+	for _, n := range nodes {
+		if n.proxy != nil {
+			_ = n.proxy.Close()
+		}
+	}
 }
 
 // NodeCount 返回导入的节点总数（含不支持项）。
@@ -174,6 +188,12 @@ func (s *Session) nodeAt(i int64) (node, error) {
 // Import 解析 Clash YAML 内容，返回可用节点数。
 // 错误信息面向用户，不含任何凭据。
 func (s *Session) Import(content string) (int64, error) {
+	if len(content) > 2<<20 {
+		return 0, errors.New("订阅超过 2 MiB")
+	}
+	if looksLikeBase64Links(content) && !strings.Contains(content, "proxies:") {
+		return 0, errors.New("仅支持 Clash YAML，请在订阅服务中选择 Clash 格式")
+	}
 	var root map[string]any
 	if err := yaml.Unmarshal([]byte(content), &root); err != nil {
 		return 0, errors.New("YAML 解析失败：请确认粘贴的是 Clash 订阅内容")
@@ -218,9 +238,10 @@ func (s *Session) Import(content string) (int64, error) {
 				n.reason = reason
 				break
 			}
+			m["type"] = proto
 			p, err := adapter.ParseProxy(m)
 			if err != nil {
-				n.reason = trimErr(err)
+				n.reason = "节点参数无效或协议组合不支持"
 				break
 			}
 			n.proxy = p
@@ -233,8 +254,10 @@ func (s *Session) Import(content string) (int64, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		closeNodes(nodes)
 		return 0, errors.New("会话已关闭")
 	}
+	closeNodes(s.nodes)
 	s.nodes = nodes
 	s.mu.Unlock()
 	return supported, nil
@@ -243,6 +266,16 @@ func (s *Session) Import(content string) (int64, error) {
 // validateServer 校验 server/port 必填，并拒绝回环、内网与链路本地目标。
 // 域名解析失败不拦截（拨号阶段自然失败并给出原因）。
 func validateServer(m map[string]any) string {
+	for key, v := range m {
+		switch strings.ToLower(key) {
+		case "skip-cert-verify":
+			if v != false {
+				return "不支持跳过证书校验"
+			}
+		case "dialer-proxy", "interface-name", "routing-mark", "certificate", "private-key", "ca", "ca-str":
+			return "不支持外部证书、指定接口或代理链"
+		}
+	}
 	server, _ := m["server"].(string)
 	if strings.TrimSpace(server) == "" {
 		return "缺少 server 字段"
@@ -282,9 +315,7 @@ func isPublicIP(ip net.IP) bool {
 
 func looksLikeBase64Links(s string) bool {
 	t := strings.TrimSpace(s)
-	if len(t) == 0 || len(t) > 8 {
-		// 链接列表通常更长；这里只做轻量嗅探：包含 :// 协议前缀
-	}
+
 	for _, p := range []string{"vless://", "vmess://", "ss://", "trojan://", "ssr://", "hysteria2://", "hy2://"} {
 		if strings.Contains(t, p) {
 			return true
@@ -297,12 +328,19 @@ func looksLikeBase64Links(s string) bool {
 	return false
 }
 
+// 网络错误可能包含完整 URL、查询参数或节点凭据。只返回可公开的类别。
 func trimErr(err error) string {
-	msg := err.Error()
-	if len(msg) > maxErrLen {
-		msg = msg[:maxErrLen]
+	var netErr net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "已停止"
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
+		return "请求超时"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "数据传输中断"
+	default:
+		return "请求失败，请检查节点或测试源"
 	}
-	return msg
 }
 
 // ---- HTTP 客户端 ------------------------------------------------------
@@ -326,7 +364,9 @@ func (s *Session) transport(p C.Proxy) *http.Transport {
 				Host:    host,
 				DstPort: uint16(port),
 			}
-			return p.DialContext(ctx, md) // 禁止回退直连：失败直接报错
+			dialCtx, cancel := context.WithTimeout(ctx, segFirstByteWait)
+			defer cancel()
+			return p.DialContext(dialCtx, md) // 禁止回退直连：失败直接报错
 		},
 		Proxy:                 nil, // 禁用环境代理
 		DisableCompression:    true,
@@ -351,7 +391,7 @@ func checkTestURL(raw string) (*url.URL, error) {
 	if err != nil {
 		return nil, errors.New("测试地址无效")
 	}
-	if !strings.EqualFold(u.Scheme, "https") {
+	if !strings.EqualFold(u.Scheme, "https") || u.User != nil {
 		return nil, errors.New("测试地址必须是 HTTPS")
 	}
 	host := u.Hostname()
@@ -437,9 +477,9 @@ func (s *Session) RunLatency(i int64, testURL string, timeoutMs, attempts int64)
 			t0 := time.Now()
 			resp, derr := client.Do(req)
 			if derr == nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				// 延迟探测只读响应头，避免把意外的大文件算入本轮流量。
 				resp.Body.Close()
-				smp.OK = resp.StatusCode >= 200 && resp.StatusCode < 300
+				smp.OK = resp.StatusCode == http.StatusNoContent
 				smp.Status = resp.StatusCode
 				if !firstByte.IsZero() {
 					smp.TtfbMs = firstByte.Sub(t0).Milliseconds()
@@ -491,12 +531,15 @@ func (s *Session) RunDownload(i int64, testURL string, warmupMs, maxMs, maxBytes
 	}
 	prog.setPhase("连接中")
 
-	ctx, cancel := context.WithCancel(base)
-	defer cancel()
 	tr := s.transport(n.proxy)
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, CheckRedirect: rejectRedirect}
+	return measureDownload(base, client, u, warmupMs, maxMs, maxBytes, prog)
+}
 
+func measureDownload(base context.Context, client *http.Client, u *url.URL, warmupMs, maxMs, maxBytes int64, prog *Progress) (string, error) {
+	ctx, cancel := context.WithCancel(base)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return "", err
@@ -506,52 +549,40 @@ func (s *Session) RunDownload(i int64, testURL string, warmupMs, maxMs, maxBytes
 	req.Header.Set("Cache-Control", "no-cache")
 
 	type result struct {
-		Status       int     `json:"status"`
-		Bytes        int64   `json:"bytes"`
-		WarmupBytes  int64   `json:"warmup_bytes"`
-		FirstByteMs  int64   `json:"first_byte_ms"`
-		ElapsedMs    int64   `json:"elapsed_ms"`
-		PerSecond    []int64 `json:"per_second"`
-		Cancelled    bool    `json:"cancelled"`
-		Invalid      string  `json:"invalid,omitempty"`
-		Err          string  `json:"err,omitempty"`
+		Status      int     `json:"status"`
+		Bytes       int64   `json:"bytes"`
+		WarmupBytes int64   `json:"warmup_bytes"`
+		FirstByteMs int64   `json:"first_byte_ms"`
+		ElapsedMs   int64   `json:"elapsed_ms"`
+		PerSecond   []int64 `json:"per_second"`
+		Cancelled   bool    `json:"cancelled"`
+		Invalid     string  `json:"invalid,omitempty"`
+		Err         string  `json:"err,omitempty"`
 	}
 	res := result{PerSecond: []int64{}}
 
+	if maxBytes <= 0 || maxMs <= 0 || warmupMs < 0 {
+		return "", errors.New("下载预算或测量时长无效")
+	}
+	// 即使服务器只返回响应头，或在数据流中途停止发送，也必须按时退出。
+	timer := time.AfterFunc(segFirstByteWait, cancel)
+	defer timer.Stop()
 	doStart := time.Now()
 	resp, derr := client.Do(req)
 	if derr != nil {
 		res.Err = trimErr(derr)
-		if ctx.Err() != nil && base.Err() != nil {
-			res.Cancelled = true
-			res.Err = ""
+		if base.Err() != nil {
+			res.Cancelled, res.Err = true, ""
+		} else if ctx.Err() != nil {
+			res.Err = "等待首字节超时"
 		}
 		out, _ := json.Marshal(res)
 		return string(out), nil
 	}
-	if resp.StatusCode != 200 && resp.StatusCode != 206 {
-		res.Status = resp.StatusCode
-		res.Err = fmt.Sprintf("状态码 %d", resp.StatusCode)
-		resp.Body.Close()
-		out, _ := json.Marshal(res)
-		return string(out), nil
-	}
+	defer resp.Body.Close()
 	res.Status = resp.StatusCode
-	if enc := resp.Header.Get("Content-Encoding"); enc != "" && !strings.EqualFold(enc, "identity") {
-		res.Invalid = "响应被压缩（" + enc + "）"
-		resp.Body.Close()
-		out, _ := json.Marshal(res)
-		return string(out), nil
-	}
-	if ct := resp.Header.Get("Content-Type"); strings.Contains(strings.ToLower(ct), "text/html") {
-		res.Invalid = "返回的是网页而不是测速文件"
-		resp.Body.Close()
-		out, _ := json.Marshal(res)
-		return string(out), nil
-	}
-	if cl := resp.ContentLength; cl > 0 && cl < 64*1024 {
-		res.Invalid = "文件过短，疑似错误页"
-		resp.Body.Close()
+	if reason := invalidBody(resp); reason != "" {
+		res.Invalid = reason
 		out, _ := json.Marshal(res)
 		return string(out), nil
 	}
@@ -559,80 +590,93 @@ func (s *Session) RunDownload(i int64, testURL string, warmupMs, maxMs, maxBytes
 	warmup := time.Duration(warmupMs) * time.Millisecond
 	window := time.Duration(maxMs) * time.Millisecond
 	buf := make([]byte, 64*1024)
-	var firstByte time.Time
-	var windowStart time.Time
-	var total, warmupBytes int64
-	readErr := ""
-
-	for {
-		if ctx.Err() != nil {
-			break
-		}
-		nr, rerr := resp.Body.Read(buf)
+	var firstByte, windowStart, end time.Time
+	var total int64
+	for total < maxBytes && ctx.Err() == nil {
+		// 把预热、最后不足一个缓冲区的尾包都算进硬上限。
+		nr, rerr := resp.Body.Read(buf[:min(int64(len(buf)), maxBytes-total)])
+		now := time.Now()
 		if nr > 0 {
-			now := time.Now()
+			total += int64(nr)
+			prog.addBytes(int64(nr))
 			if firstByte.IsZero() {
+				if !timer.Stop() {
+					break
+				}
 				firstByte = now
 				res.FirstByteMs = now.Sub(doStart).Milliseconds()
 				windowStart = now.Add(warmup)
+				end = windowStart.Add(window)
+				timer.Reset(time.Until(end))
 				prog.setPhase("下载中")
 			}
-			total += int64(nr)
-			prog.addBytes(int64(nr))
+			if !now.Before(end) {
+				break
+			}
 			if now.Before(windowStart) {
-				warmupBytes += int64(nr)
+				res.WarmupBytes += int64(nr)
 			} else {
+				res.Bytes += int64(nr)
 				idx := int(now.Sub(windowStart) / time.Second)
 				for len(res.PerSecond) <= idx {
 					res.PerSecond = append(res.PerSecond, 0)
 				}
 				res.PerSecond[idx] += int64(nr)
-			}
-			if firstByte != (time.Time{}) {
-				elapsed := now.Sub(firstByte)
-				prog.setElapsed(elapsed.Milliseconds())
-				if elapsed > 250*time.Millisecond {
-					prog.setBps(int64(float64(total-warmupBytes) / elapsed.Seconds()))
+				if elapsed := now.Sub(windowStart); elapsed >= 250*time.Millisecond {
+					prog.setBps(int64(float64(res.Bytes) / elapsed.Seconds()))
 				}
 			}
-			if maxBytes > 0 && total-warmupBytes >= maxBytes {
-				break
-			}
-			if !windowStart.IsZero() && window > 0 && now.Sub(windowStart) >= window {
-				break
-			}
+			prog.setElapsed(now.Sub(firstByte).Milliseconds())
 		}
 		if rerr != nil {
-			if rerr != io.EOF && ctx.Err() == nil {
-				readErr = trimErr(rerr)
+			if ctx.Err() == nil && (end.IsZero() || now.Before(end)) {
+				if rerr != io.EOF {
+					res.Err = trimErr(rerr)
+				} else if total < maxBytes {
+					res.Invalid = "文件提前结束，请使用更大的测速文件"
+				}
 			}
 			break
 		}
-		// 预热期结束后仍要遵守整体墙钟：预热 + 窗口 + 1s 余量
-		if firstByte != (time.Time{}) && window > 0 && time.Since(firstByte) > warmup+window+time.Second {
-			break
-		}
 	}
-	resp.Body.Close()
-
-	res.Bytes = total - warmupBytes
-	res.WarmupBytes = warmupBytes
-	if !firstByte.IsZero() {
-		res.ElapsedMs = time.Since(firstByte).Milliseconds()
-	}
-	if ctx.Err() != nil && base.Err() != nil {
+	if base.Err() != nil {
 		res.Cancelled = true
+	} else if firstByte.IsZero() && res.Invalid == "" && res.Err == "" {
+		res.Err = "等待首字节超时"
 	}
-	res.Err = readErr
+	if !firstByte.IsZero() {
+		elapsed := min(time.Since(firstByte), warmup+window)
+		res.ElapsedMs = elapsed.Milliseconds()
+		// 只有完整的一秒可参与峰值与时长判定，补足阻塞产生的整秒零值。
+		seconds := int(max(elapsed-warmup, 0) / time.Second)
+		for len(res.PerSecond) < seconds {
+			res.PerSecond = append(res.PerSecond, 0)
+		}
+		res.PerSecond = res.PerSecond[:seconds]
+	}
 	prog.setPhase("完成")
 	out, _ := json.Marshal(res)
 	return string(out), nil
 }
 
+// 本应用没有发送 Range。拒绝不完整的响应、错误页及透明压缩。
+func invalidBody(resp *http.Response) string {
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	if enc := resp.Header.Get("Content-Encoding"); enc != "" && !strings.EqualFold(enc, "identity") {
+		return "响应被压缩"
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "html") || strings.Contains(ct, "json") || strings.Contains(ct, "xml") {
+		return "返回了网页或错误信息"
+	}
+	return ""
+}
+
 // ---- HLS 测量 ---------------------------------------------------------
 
 type segRec struct {
-	URI         string  `json:"uri"`
 	ExtinfSec   float64 `json:"extinf"`
 	Bytes       int64   `json:"bytes"`
 	StartMs     int64   `json:"start_ms"`
@@ -671,42 +715,62 @@ func (s *Session) RunHls(i int64, manifestURL string, targetBitrateKbps, maxByte
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, CheckRedirect: rejectRedirect}
 
-	fetchText := func(u *url.URL, limit int64, timeout time.Duration) (string, int, error) {
-		cctx, ccancel := context.WithTimeout(ctx, timeout)
+	root, err := checkTestURL(manifestURL)
+	if err != nil {
+		return "", err
+	}
+	return measureHLS(ctx, client, root, targetBitrateKbps, maxBytes, maxMediaSec, prog)
+}
+
+func measureHLS(ctx context.Context, client *http.Client, root *url.URL, targetBitrateKbps, maxBytes, maxMediaSec int64, prog *Progress) (string, error) {
+	fail := func(reason string) (string, error) {
+		out, _ := json.Marshal(map[string]any{"aborted": reason, "bytes_total": prog.Bytes()})
+		return string(out), nil
+	}
+	fetchText := func(u *url.URL) (string, string) {
+		remaining := maxBytes - prog.Bytes()
+		if remaining <= 0 {
+			return "", "达到流量上限"
+		}
+		cctx, ccancel := context.WithTimeout(ctx, 20*time.Second)
 		defer ccancel()
 		req, err := http.NewRequestWithContext(cctx, http.MethodGet, u.String(), nil)
 		if err != nil {
-			return "", 0, err
+			return "", "清单地址无效"
 		}
 		req.Header.Set("Accept-Encoding", "identity")
 		req.Header.Set("User-Agent", userAgent)
 		resp, err := client.Do(req)
 		if err != nil {
-			return "", 0, err
+			return "", trimErr(err)
 		}
 		defer resp.Body.Close()
-		if resp.StatusCode != 200 && resp.StatusCode != 206 {
-			return "", resp.StatusCode, fmt.Errorf("状态码 %d", resp.StatusCode)
+		if reason := invalidBody(resp); reason != "" {
+			return "", reason
 		}
-		b, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+		b, err := io.ReadAll(io.LimitReader(resp.Body, min(remaining, manifestLimit+1)))
+		prog.addBytes(int64(len(b)))
 		if err != nil {
-			return "", resp.StatusCode, err
+			return "", trimErr(err)
 		}
-		return string(b), resp.StatusCode, nil
+		if int64(len(b)) >= remaining {
+			return "", "达到流量上限"
+		}
+		if len(b) > manifestLimit {
+			return "", "清单过大"
+		}
+		text := strings.TrimSpace(string(b))
+		if !strings.HasPrefix(text, "#EXTM3U") {
+			return "", "无效的 HLS 清单"
+		}
+		return text, ""
 	}
-
 	manifestStart := time.Now()
 	prog.setPhase("读取清单")
-	root, err := checkTestURL(manifestURL)
-	if err != nil {
-		return "", err
+	text, reason := fetchText(root)
+	if reason != "" {
+		return fail(reason)
 	}
-	text, _, err := fetchText(root, manifestLimit, 20*time.Second)
-	if err != nil {
-		out, _ := json.Marshal(map[string]any{"err": trimErr(err)})
-		return string(out), nil
-	}
-	manifestMs := time.Since(manifestStart).Milliseconds()
 
 	// 解析清单：可能是主清单（含变体）或媒体清单
 	variantBw := int64(0)
@@ -748,27 +812,23 @@ func (s *Session) RunHls(i int64, manifestURL string, targetBitrateKbps, maxByte
 			}
 		}
 		if best.bw < 0 || best.uri == "" {
-			out, _ := json.Marshal(map[string]any{"err": "主清单中没有可用变体"})
-			return string(out), nil
+			return fail("主清单中没有可用变体")
 		}
 		variantBw = best.bw
 		ref, err := root.Parse(best.uri)
 		if err != nil {
-			out, _ := json.Marshal(map[string]any{"err": "变体地址无效"})
-			return string(out), nil
+			return fail("变体地址无效")
 		}
 		if !sameHost(ref, root) {
-			out, _ := json.Marshal(map[string]any{"err": "变体地址不在允许的主机内"})
-			return string(out), nil
+			return fail("变体地址不在允许的主机内")
 		}
 		mediaURL = ref
-		text, _, err = fetchText(mediaURL, manifestLimit, 20*time.Second)
-		if err != nil {
-			out, _ := json.Marshal(map[string]any{"err": trimErr(err)})
-			return string(out), nil
+		text, reason = fetchText(mediaURL)
+		if reason != "" {
+			return fail(reason)
 		}
 	}
-
+	manifestMs := time.Since(manifestStart).Milliseconds()
 	// 媒体清单 → 分片列表
 	type segPlan struct {
 		uri    *url.URL
@@ -790,10 +850,14 @@ func (s *Session) RunHls(i int64, manifestURL string, targetBitrateKbps, maxByte
 					v = v[:i]
 				}
 				f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-				if err == nil {
-					pending, hasPend = f, true
+				if err != nil || f <= 0 || math.IsNaN(f) || math.IsInf(f, 0) || hasPend {
+					return fail("无效的分片时长")
 				}
+				pending, hasPend = f, true
 				continue
+			}
+			if strings.HasPrefix(line, "#EXT-X-BYTERANGE") || strings.HasPrefix(line, "#EXT-X-MAP") {
+				return fail("暂不支持字节范围或独立初始化分片")
 			}
 			if strings.HasPrefix(line, "#EXT-X-KEY") {
 				attrs := splitAttrs(line)
@@ -804,8 +868,7 @@ func (s *Session) RunHls(i int64, manifestURL string, targetBitrateKbps, maxByte
 					}
 				}
 				if method != "NONE" {
-					out, _ := json.Marshal(map[string]any{"err": "清单包含加密分片，首版不支持"})
-					return string(out), nil
+					return fail("清单包含加密分片，首版不支持")
 				}
 				continue
 			}
@@ -813,12 +876,11 @@ func (s *Session) RunHls(i int64, manifestURL string, targetBitrateKbps, maxByte
 				continue
 			}
 			ref, err := mediaURL.Parse(line)
-			if err != nil {
-				continue
+			if err != nil || !hasPend {
+				return fail("分片地址或时长无效")
 			}
 			if !strings.EqualFold(ref.Scheme, "https") || !sameHost(ref, root) {
-				out, _ := json.Marshal(map[string]any{"err": "分片地址不在允许的主机内"})
-				return string(out), nil
+				return fail("分片地址不在允许的主机内")
 			}
 			d := 0.0
 			if hasPend {
@@ -832,105 +894,111 @@ func (s *Session) RunHls(i int64, manifestURL string, targetBitrateKbps, maxByte
 		}
 	}
 	if len(segs) == 0 {
-		out, _ := json.Marshal(map[string]any{"err": "清单中没有分片"})
-		return string(out), nil
+		return fail("清单中没有分片")
 	}
 
 	// 逐片下载（同一次复测内复用连接池）
 	var records []segRec
-	var bytesTotal, mediaSec int64
+	var mediaSec float64
 	aborted := ""
+	buf := make([]byte, 64*1024)
 	for si, sg := range segs {
+		if mediaSec+1e-6 >= float64(maxMediaSec) {
+			break
+		}
 		if ctx.Err() != nil {
 			aborted = "已停止"
 			break
 		}
-		if maxBytes > 0 && bytesTotal >= maxBytes {
+		remaining := maxBytes - prog.Bytes()
+		if remaining <= 0 {
 			aborted = "达到流量上限"
 			break
 		}
-		if mediaSec >= maxMediaSec {
-			break
-		}
-		prog.setPhase(fmt.Sprintf("分片 %d/%d", si+1, len(segs)))
-		rec := segRec{URI: sg.uri.RequestURI(), ExtinfSec: sg.extinf}
-		t0 := time.Now()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, sg.uri.String(), nil)
-		if err != nil {
-			rec.Err = trimErr(err)
-			records = append(records, rec)
-			aborted = "请求构造失败"
-			break
-		}
-		req.Header.Set("Accept-Encoding", "identity")
-		req.Header.Set("User-Agent", userAgent)
-		resp, err := client.Do(req)
-		if err != nil {
-			rec.Err = trimErr(err)
-			if ctx.Err() != nil {
-				rec.Err = ""
-				aborted = "已停止"
-			}
-				records = append(records, rec)
-				break
-			}
-			rec.Status = resp.StatusCode
-		rec.OK = resp.StatusCode == 200 || resp.StatusCode == 206
-		var segBytes int64
-		if rec.OK {
-			buf := make([]byte, 64*1024)
-			for {
-				if ctx.Err() != nil {
-					break
-				}
-				nr, rerr := resp.Body.Read(buf)
-				if nr > 0 {
-					now := time.Now()
-					if rec.FirstByteMs == 0 {
-						rec.FirstByteMs = now.Sub(t0).Milliseconds()
-					}
-					segBytes += int64(nr)
-					bytesTotal += int64(nr)
-					prog.addBytes(int64(nr))
-					if maxBytes > 0 && bytesTotal >= maxBytes {
-						break
-					}
-				}
-				if rerr != nil {
-					if rerr != io.EOF {
-						rec.Err = trimErr(rerr)
-					}
-					break
-				}
-			}
-		}
-		resp.Body.Close()
-		rec.Bytes = segBytes
-		rec.DoneMs = time.Since(t0).Milliseconds()
+		prog.setPhase(fmt.Sprintf("分片 %d", si+1))
+		rec := segRec{ExtinfSec: sg.extinf, StartMs: time.Since(manifestStart).Milliseconds()}
+		readSegment(ctx, client, sg.uri, remaining, buf, prog, &rec)
 		records = append(records, rec)
-		mediaSec += int64(sg.extinf + 0.5)
 		prog.setElapsed(time.Since(manifestStart).Milliseconds())
-		if !rec.OK || rec.Err != "" {
-			aborted = "分片失败"
+		if !rec.OK {
+			aborted = rec.Err
 			break
 		}
-		if sg.extinf > 0 && int64(sg.extinf+0.5) >= maxMediaSec {
-			break
-		}
+		mediaSec += sg.extinf
+	}
+	if aborted == "" && mediaSec+1e-6 < float64(maxMediaSec) {
+		aborted = "样片时长不足"
 	}
 	prog.setPhase("完成")
 	payload := map[string]any{
 		"manifest_ms": manifestMs,
 		"variant_bw":  variantBw,
 		"segments":    records,
-		"bytes_total": bytesTotal,
+		"bytes_total": prog.Bytes(),
 		"media_sec":   mediaSec,
 	}
 	if aborted != "" {
 		payload["aborted"] = aborted
 	}
-	out, _ := json.Marshal(payload)
-	return string(out), nil
+	out, err := json.Marshal(payload)
+	return string(out), err
+}
+
+// 只有完整读完的媒体分片才能增加可播放时长，预算截断和异常 EOF 只记流量。
+func readSegment(base context.Context, client *http.Client, u *url.URL, remaining int64, buf []byte, prog *Progress, rec *segRec) {
+	ctx, cancel := context.WithTimeout(base, 45*time.Second)
+	defer cancel()
+	t0 := time.Now()
+	defer func() { rec.DoneMs = max(1, time.Since(t0).Milliseconds()) }()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		rec.Err = "分片地址无效"
+		return
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := client.Do(req)
+	if err != nil {
+		rec.Err = trimErr(err)
+		return
+	}
+	defer resp.Body.Close()
+	rec.Status = resp.StatusCode
+	if reason := invalidBody(resp); reason != "" {
+		rec.Err = reason
+		return
+	}
+	for rec.Bytes < remaining {
+		n, err := resp.Body.Read(buf[:min(int64(len(buf)), remaining-rec.Bytes)])
+		if n > 0 {
+			if rec.Bytes == 0 {
+				rec.FirstByteMs = time.Since(t0).Milliseconds()
+			}
+			rec.Bytes += int64(n)
+			prog.addBytes(int64(n))
+		}
+		if ctx.Err() != nil {
+			rec.Err = trimErr(ctx.Err())
+			return
+		}
+		if err != nil {
+			if err != io.EOF {
+				rec.Err = trimErr(err)
+				return
+			}
+			if rec.Bytes == 0 {
+				rec.Err = "空分片"
+				return
+			}
+			rec.OK = true
+			return
+		}
+	}
+	if rec.Bytes == resp.ContentLength {
+		rec.OK = true
+	} else {
+		rec.Err = "达到流量上限，分片未收完"
+	}
 }
 
 func splitAttrs(line string) [][2]string {
@@ -978,8 +1046,7 @@ func splitCommas(s string) []string {
 }
 
 func sameHost(a, b *url.URL) bool {
-	ah, bh := a.Hostname(), b.Hostname()
-	return strings.EqualFold(ah, bh)
+	return a.Scheme == "https" && a.User == nil && strings.EqualFold(a.Host, b.Host)
 }
 
 func abs64(v int64) int64 {
@@ -988,6 +1055,3 @@ func abs64(v int64) int64 {
 	}
 	return v
 }
-
-// 防止未使用导入（部分平台编译差异）。
-var _ = os.Getenv

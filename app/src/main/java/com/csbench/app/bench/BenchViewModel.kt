@@ -9,28 +9,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import bridge.Progress
-import com.csbench.app.data.BenchSettings
-import com.csbench.app.data.NodeMeta
-import com.csbench.app.data.NodeResults
-import com.csbench.app.data.SettingsStore
-import com.csbench.app.data.Stage
-import com.csbench.app.data.SubscriptionFetcher
-import com.csbench.app.data.VideoSimData
-import java.util.concurrent.atomic.AtomicInteger
+import com.csbench.app.data.*
+import kotlinx.coroutines.*
 import java.util.regex.Pattern
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 
 /** 界面节点（含勾选状态）。 */
 data class NodeUi(
@@ -90,7 +74,19 @@ data class BenchUiState(
 data class RunPlan(
     val runSustained: Boolean = false,
     val runVideo: Boolean = false,
-)
+) {
+    fun candidates(ranked: List<Int>) = Phase.ChooseNext(
+        sustainDefault = if (runSustained) ranked.take(3) else emptyList(),
+        videoDefault = if (runVideo) ranked.take(2) else emptyList(),
+    )
+}
+
+fun Stage.byteLimit(remaining: Long): Long = remaining.coerceIn(0L, when (this) {
+    Stage.LATENCY -> 0L
+    Stage.QUICK -> 4_000_000L
+    Stage.SUSTAIN -> 64_000_000L
+    Stage.VIDEO -> 80_000_000L
+})
 
 /** 疑似公告节点：默认取消勾选，可手动恢复。 */
 private val ANNOUNCE = Pattern.compile("剩余|流量|到期|过期|官网|网址|套餐|重置|expire|traffic|Telegram|电报|群")
@@ -104,108 +100,140 @@ class BenchViewModel(private val app: Application) : ViewModel() {
     private var runJob: Job? = null
     private var resumeSignal: CompletableDeferred<Unit>? = null
 
-    /** 用户主动停止（区别于后台暂停/闸门暂停）。 */
-    @Volatile private var userStopped = false
+    // 所有队列状态在 Main 上变更。IO 层只返回一次测量结果。
+    private var interruption = 0
+    private var currentNetwork: Network? = null
+    private val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val monitor = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            viewModelScope.launch {
+                val vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                val metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                val name = when {
+                    vpn -> "VPN"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "移动网络"
+                    else -> "其他网络"
+                }
+                val st = _state.value
+                val changed = currentNetwork != null && currentNetwork != network
+                currentNetwork = network
+                _state.update { it.copy(vpnActive = vpn, metered = metered, netName = name) }
+                if (changed || vpn != st.vpnActive || metered != st.metered) {
+                    pause("网络已变化。继续将重测中断项，已用流量仍计入本轮。")
+                }
+            }
+        }
 
-    /** 生命周期暂停：退后台取消当前下载并暂停队列。 */
-    @Volatile private var lifecyclePaused = false
-
-    /** 计费网络下用户已明确同意大流量测试。 */
-    @Volatile private var meteredConfirmed = false
+        override fun onLost(network: Network) {
+            viewModelScope.launch {
+                if (network == currentNetwork) {
+                    currentNetwork = null
+                    _state.update { it.copy(netName = "", vpnActive = false, metered = false) }
+                    pause("网络连接已断开，请联网后继续。")
+                }
+            }
+        }
+    }
 
     init {
         viewModelScope.launch {
-            SettingsStore.flow(app).collect { s ->
-                _state.update { it.copy(settings = s) }
-            }
+            SettingsStore.flow(app).collect { s -> _state.update { it.copy(settings = s) } }
         }
-        registerNetworkMonitor()
+        cm.registerDefaultNetworkCallback(monitor)
     }
 
-    private fun registerNetworkMonitor() {
-        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                val vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                val metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-                val wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                val cellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                val name = when {
-                    vpn -> "VPN"
-                    wifi -> "Wi-Fi"
-                    cellular -> "移动网络"
-                    else -> "其他网络"
-                }
-                val wasMetered = _state.value.metered
-                val wasRunning = _state.value.phase is Phase.Running
-                _state.update { it.copy(vpnActive = vpn, metered = metered, netName = name) }
-                if (metered != wasMetered) meteredConfirmed = false
-                // 检测到 VPN 传输：默认暂停，不擅自关闭它
-                if (vpn && wasRunning) {
-                    pauseForGateFromCallback("检测到已有 VPN，可能与代理叠加。确认后点「继续」恢复测试")
-                }
-            }
-        }
-        cm.registerDefaultNetworkCallback(cb)
-    }
-
-    /** 从网络回调（非协程）触发的暂停：取消当前测量并等待用户继续。 */
-    private fun pauseForGateFromCallback(reason: String) {
-        bridge.cancel()
-        if (resumeSignal == null) resumeSignal = CompletableDeferred()
+    private fun pause(reason: String) {
+        if (_state.value.phase !is Phase.Running) return
+        interruption++
+        resumeSignal = CompletableDeferred()
         _state.update { it.copy(phase = Phase.Paused(reason)) }
+        bridge.cancel()
     }
 
-    // ---- 导入 ------------------------------------------------------------
+    fun resumeRun() {
+        val st = _state.value
+        if (st.phase !is Phase.Paused) return
+        if (currentNetwork == null) {
+            _state.update { it.copy(phase = Phase.Paused("当前没有可用网络，请联网后继续。")) }
+            return
+        }
+        resumeSignal?.complete(Unit)
+    }
 
-    fun importFromUrl(url: String) {
-        viewModelScope.launch {
-            _state.update { it.copy(phase = Phase.Importing("拉取订阅…")) }
-            SubscriptionFetcher.fetch(url)
-                .onSuccess { (text, bytes) ->
-                    _state.update { it.copy(subBytes = bytes) }
-                    importContent(text)
-                }
-                .onFailure { e ->
-                    _state.update { it.copy(phase = Phase.Finished(e.message ?: "订阅拉取失败")) }
-                }
+    fun pauseForBack() = pause("已暂停测试。继续可重测中断项，再次返回将停止测试。")
+
+    fun onAppBackground() {
+        pause("已退到后台。回到前台后点「继续」将重测中断项。")
+    }
+
+    private suspend fun awaitReady() {
+        resumeSignal?.await()
+        resumeSignal = null
+        bridge.resume()
+    }
+
+    fun stopRun() {
+        runJob?.cancel()
+        bridge.cancel()
+        resumeSignal = null
+        stopLive()
+        _state.update { it.copy(phase = Phase.Finished("已停止")) }
+    }
+
+    fun finishSelection() {
+        if (_state.value.phase is Phase.ChooseNext) {
+            _state.update { it.copy(phase = Phase.Finished(null)) }
         }
     }
 
-    fun importContent(text: String) {
+    fun importFromUrl(url: String) = startImport("拉取订阅…") {
+        SubscriptionFetcher.fetch(url).getOrThrow()
+    }
+
+    fun importContent(text: String) = startImport("解析节点…") { text to 0L }
+
+    fun importFile(uri: android.net.Uri) = startImport("读取文件…") {
+        val content = app.contentResolver.openInputStream(uri)?.use { SubscriptionFetcher.readSubscription(it) }
+            ?: error("无法打开所选文件")
+        content.first to 0L
+    }
+
+    private fun startImport(note: String, load: suspend () -> Pair<String, Long>) {
+        if (_state.value.phase is Phase.Importing || runJob?.isCompleted == false) return
+        _state.update {
+            it.copy(imported = false, nodes = emptyList(), results = emptyMap(),
+                totalBytes = 0, subBytes = 0, phase = Phase.Importing(note))
+        }
         viewModelScope.launch {
-            _state.update { it.copy(phase = Phase.Importing("解析节点…")) }
             try {
-                val supported = withContext(Dispatchers.IO) { bridge.importYaml(text) }
-                val count = bridge.nodeCount()
-                val nodes = (0 until count).map { i ->
-                    val meta = bridge.nodeMeta(i)
-                    val announce = ANNOUNCE.matcher(meta.name).find()
-                    NodeUi(meta = meta, selected = meta.supported && !announce, announcement = announce)
-                }
-                if (supported == 0) {
-                    _state.update {
-                        it.copy(phase = Phase.Finished("没有可测节点：${firstReason(nodes)}"))
+                val (text, bytes) = withContext(Dispatchers.IO) { load() }
+                _state.update { it.copy(subBytes = bytes, phase = Phase.Importing("解析节点…")) }
+                val nodes = withContext(Dispatchers.IO) {
+                    bridge.importYaml(text)
+                    List(bridge.nodeCount()) { i ->
+                        val meta = bridge.nodeMeta(i)
+                        val announce = ANNOUNCE.matcher(meta.name).find()
+                        NodeUi(meta, meta.supported && !announce, announce)
                     }
-                    return@launch
                 }
-                _state.update {
-                    it.copy(
-                        imported = true,
-                        nodes = nodes,
-                        results = emptyMap(),
-                        totalBytes = 0,
-                        phase = Phase.Idle,
-                    )
+                if (nodes.none { it.meta.supported }) {
+                    val reason = nodes.firstOrNull()?.meta?.reason ?: "订阅为空"
+                    _state.update { it.copy(phase = Phase.Finished("没有可测节点，$reason")) }
+                } else {
+                    _state.update { it.copy(imported = true, nodes = nodes, phase = Phase.Idle) }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _state.update { it.copy(phase = Phase.Finished(e.message ?: "解析失败")) }
+                val message = when (e) {
+                    is java.io.IOException, is SecurityException -> "无法读取文件，请重新选择"
+                    else -> e.message ?: "导入失败，请检查订阅格式"
+                }
+                _state.update { it.copy(phase = Phase.Finished(message)) }
             }
         }
     }
-
-    private fun firstReason(nodes: List<NodeUi>): String =
-        nodes.firstOrNull { !it.meta.supported }?.meta?.reason ?: "订阅为空"
 
     fun toggleNode(index: Int) {
         _state.update { st ->
@@ -224,271 +252,142 @@ class BenchViewModel(private val app: Application) : ViewModel() {
         viewModelScope.launch { SettingsStore.update(app, transform) }
     }
 
-    // ---- 运行控制 ---------------------------------------------------------
-
-    /** 开始轻量快测（延迟 + 快测），plan 决定之后是否进入候选选择。 */
-    fun startQuickRun() {
-        if (_state.value.phase is Phase.Running) return
-        userStopped = false
+    private fun runTask(block: suspend () -> Phase) {
+        if (runJob?.isCompleted == false) return
         runJob = viewModelScope.launch {
-            val targets = _state.value.selectedTestable.map { it.meta.index }
-            if (targets.isEmpty()) return@launch
-
-            gateIfNeeded(heavy = false)
-            runLatencyStage(targets)
-            if (userStopped) {
-                _state.update { it.copy(phase = Phase.Finished("已停止")) }
-                return@launch
-            }
-            runQuickStage(quickCandidates())
-            if (userStopped) {
-                _state.update { it.copy(phase = Phase.Finished("已停止")) }
-                return@launch
-            }
-            if (_state.value.plan.runSustained || _state.value.plan.runVideo) {
-                val ranked = rankedByQuick()
-                _state.update {
-                    it.copy(
-                        phase = Phase.ChooseNext(
-                            sustainDefault = ranked.take(3),
-                            videoDefault = ranked.take(2),
-                        ),
-                    )
-                }
-            } else {
-                _state.update { it.copy(phase = Phase.Finished(null)) }
-            }
-        }
-    }
-
-    /** 快测完成后继续：执行持续下载与视频复测。 */
-    fun continueStages(sustainIdx: Set<Int>, videoIdx: Set<Int>) {
-        if (_state.value.phase !is Phase.ChooseNext) return
-        userStopped = false
-        runJob = viewModelScope.launch {
-            if (sustainIdx.isNotEmpty()) {
-                gateIfNeeded(heavy = true)
-                runDownloadStage(Stage.SUSTAIN, sustainIdx.toList(), warmupMs = 1_000, maxMs = 8_000, maxBytes = 63L * 1000 * 1000)
-            }
-            if (videoIdx.isNotEmpty() && !userStopped) {
-                gateIfNeeded(heavy = true)
-                runVideoStage(videoIdx)
-            }
-            _state.update { it.copy(phase = Phase.Finished(if (userStopped) "已停止" else null)) }
-        }
-    }
-
-    fun stopRun() {
-        userStopped = true
-        lifecyclePaused = false
-        bridge.cancel()
-        resumeSignal?.complete(Unit)
-        resumeSignal = null
-        runJob?.cancel()
-        runJob = null
-        stopLive()
-        _state.update {
-            it.copy(phase = if (it.imported) Phase.Finished("已停止") else Phase.Idle)
-        }
-    }
-
-    /** 闸门/后台暂停后的继续。 */
-    fun resumeRun() {
-        lifecyclePaused = false
-        resumeSignal?.complete(Unit)
-        resumeSignal = null
-    }
-
-    /** 首版只在应用可见时测试：退后台取消当前下载并暂停队列。 */
-    fun onAppBackground() {
-        if (_state.value.phase is Phase.Running) {
-            lifecyclePaused = true
-            bridge.cancel()
-            pauseForGateFromCallback("已退到后台，测试已暂停。回到前台后点「继续」将重测中断的节点")
-        }
-    }
-
-    /** 单节点补测某阶段（全失败可单独重试 / 手动补测）。 */
-    fun retryNodeStage(index: Int, stage: Stage) {
-        if (_state.value.phase is Phase.Running) return
-        userStopped = false
-        runJob = viewModelScope.launch {
-            gateIfNeeded(stage == Stage.SUSTAIN || stage == Stage.VIDEO)
-            when (stage) {
-                Stage.LATENCY -> runLatencyStage(listOf(index))
-                Stage.QUICK -> runQuickStage(listOf(index))
-                Stage.SUSTAIN -> runDownloadStage(Stage.SUSTAIN, listOf(index), 1_000, 8_000, 63L * 1000 * 1000)
-                Stage.VIDEO -> runVideoStage(setOf(index))
-            }
-            _state.update { it.copy(phase = Phase.Finished("补测完成")) }
-        }
-    }
-
-    /** VPN 与计费网络闸门：默认暂停，用户明确选择后才继续。 */
-    private suspend fun gateIfNeeded(heavy: Boolean) {
-        val st = _state.value
-        if (st.vpnActive) {
-            pauseForGate("检测到已有 VPN，可能与代理叠加。确认后点「继续」恢复测试")
-            return
-        }
-        if (heavy && st.metered && !meteredConfirmed) {
-            pauseForGate("当前是计费网络（${st.netName}），大流量测试默认暂停。确认后点「继续」")
-            meteredConfirmed = true
-        }
-    }
-
-    private suspend fun pauseForGate(reason: String) {
-        _state.update { it.copy(phase = Phase.Paused(reason)) }
-        val sig = resumeSignal ?: CompletableDeferred<Unit>().also { resumeSignal = it }
-        sig.await()
-    }
-
-    // ---- 阶段实现 ---------------------------------------------------------
-
-    /** 延迟阶段：每节点 3 次独立新连接，最多 4 个节点并行。 */
-    private suspend fun runLatencyStage(targets: List<Int>) {
-        val url = _state.value.settings.latencyUrl
-        val sem = Semaphore(4)
-        val done = AtomicInteger()
-        coroutineScope {
-            targets.forEach { idx ->
-                launch(Dispatchers.IO) {
-                    sem.withPermit {
-                        if (userStopped) return@withPermit
-                        setRunning(Stage.LATENCY, idx, nodeName(idx), done.get(), targets.size, null)
-                        val r = runCatching { bridge.runLatency(idx, url) }
-                        val n = done.incrementAndGet()
-                        r.onSuccess { res -> merge(idx) { it.copy(latency = res) } }
-                        setRunning(Stage.LATENCY, null, "", n, targets.size, null)
+            try {
+                val st = _state.value
+                if (currentNetwork == null || st.vpnActive || st.metered) {
+                    resumeSignal = CompletableDeferred()
+                    _state.update {
+                        it.copy(phase = Phase.Paused("请确认当前网络和本轮流量上限后继续。"))
                     }
                 }
+                val end = block()
+                _state.update { it.copy(phase = end) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _state.update { it.copy(phase = Phase.Finished("测量失败，请检查测试源后重试")) }
             }
         }
-        setRunning(Stage.LATENCY, null, "", targets.size, targets.size, null)
     }
 
-    /** 快测候选：延迟阶段至少成功 1 次的已选节点（不按延迟淘汰）。 */
-    private fun quickCandidates(): List<Int> {
-        val st = _state.value
-        return st.selectedTestable
-            .map { it.meta.index }
-            .filter { idx -> (st.results[idx]?.latency?.okCount ?: 0) >= 1 }
-    }
-
-    /** 快测：单连接、最多 2 秒或 4 MB，一次只跑一个节点。 */
-    private suspend fun runQuickStage(targets: List<Int>) {
-        if (targets.isEmpty()) {
-            _state.update { it.copy(phase = Phase.Finished("延迟阶段全部失败。可在节点详情里单独重试")) }
-            return
+    fun startQuickRun() {
+        val targets = _state.value.selectedTestable.map { it.meta.index }
+        if (targets.isEmpty()) return
+        runTask {
+            _state.update { it.copy(totalBytes = 0, results = emptyMap()) }
+            runLatencyStage(targets)
+            val quick = targets.filter { (_state.value.results[it]?.latency?.okCount ?: 0) > 0 }
+            if (quick.isEmpty()) return@runTask Phase.Finished("延迟探测全部失败，请检查测试源或在详情中重试")
+            if (!measure(Stage.QUICK, quick)) return@runTask budgetEnd()
+            val ranked = rankedByQuick()
+            val plan = _state.value.plan
+            when {
+                ranked.isEmpty() -> Phase.Finished("没有有效的快测样本，请检查下载地址或在详情中补测")
+                plan.runSustained || plan.runVideo -> plan.candidates(ranked)
+                else -> Phase.Finished(null)
+            }
         }
-        runDownloadStage(Stage.QUICK, targets, warmupMs = 0, maxMs = 2_000, maxBytes = 4L * 1000 * 1000)
     }
 
-    /** 下载类阶段共用：单节点串行、预算检查、中断重测、实时读数。 */
-    private suspend fun runDownloadStage(
-        stage: Stage,
-        targets: List<Int>,
-        warmupMs: Long,
-        maxMs: Long,
-        maxBytes: Long,
-    ) {
-        val url = _state.value.settings.downloadUrl
+    fun continueStages(sustainIdx: Set<Int>, videoIdx: Set<Int>) {
+        if (_state.value.phase !is Phase.ChooseNext) return
+        val plan = _state.value.plan
+        runTask {
+            if (plan.runSustained && !measure(Stage.SUSTAIN, sustainIdx.toList())) return@runTask budgetEnd()
+            if (plan.runVideo && !measure(Stage.VIDEO, videoIdx.toList())) return@runTask budgetEnd()
+            Phase.Finished(null)
+        }
+    }
+
+    fun retryNodeStage(index: Int, stage: Stage) {
+        if (_state.value.phase !is Phase.Finished) return
+        runTask {
+            if (stage == Stage.LATENCY) runLatencyStage(listOf(index))
+            else if (!measure(stage, listOf(index))) return@runTask budgetEnd()
+            Phase.Finished("补测结束")
+        }
+    }
+
+    // 每批最多四个请求。暂停时等本批 IO 全部返回后再恢复，禁止旧请求覆盖暂停状态。
+    private suspend fun runLatencyStage(targets: List<Int>) {
+        val url = _state.value.settings.latencyUrl
         var done = 0
-        for (idx in targets) {
-            if (userStopped) break
-            if (!budgetLeft(maxBytes)) { noteBudget(); return }
-            done = runOneDownload(stage, idx, done, targets.size, url, warmupMs, maxMs, maxBytes)
-        }
-    }
-
-    private suspend fun runOneDownload(
-        stage: Stage,
-        idx: Int,
-        doneIn: Int,
-        total: Int,
-        url: String,
-        warmupMs: Long,
-        maxMs: Long,
-        maxBytes: Long,
-    ): Int {
-        var done = doneIn
-        val name = nodeName(idx)
-        setRunning(stage, idx, name, done, total, LiveInfo(phase = "连接中"))
-        val prog = Progress()
-        startLive(prog)
-        var r = withContext(Dispatchers.IO) {
-            runCatching { bridge.runDownload(idx, url, warmupMs, maxMs, maxBytes, prog) }
-        }
-        stopLive()
-        // 后台暂停导致的中断：恢复后重测中断项
-        while (r.isSuccess && r.getOrNull()?.cancelled == true && lifecyclePaused && !userStopped) {
-            pauseForGate("已退到后台，测试已暂停。回到前台后点「继续」将重测中断的节点")
-            if (userStopped) break
-            setRunning(stage, idx, name, done, total, LiveInfo(phase = "重测"))
-            val prog2 = Progress()
-            startLive(prog2)
-            r = withContext(Dispatchers.IO) {
-                runCatching { bridge.runDownload(idx, url, warmupMs, maxMs, maxBytes, prog2) }
-            }
-            stopLive()
-        }
-        r.onSuccess { d ->
-            addBytes(d.bytes + d.warmupBytes)
-            merge(idx) {
-                when (stage) {
-                    Stage.QUICK -> it.copy(quick = d)
-                    Stage.SUSTAIN -> it.copy(sustain = d)
-                    else -> it
+        for (batch in targets.chunked(4)) {
+            while (true) {
+                awaitReady()
+                val epoch = interruption
+                setRunning(Stage.LATENCY, null, "", done, targets.size, null)
+                val results = coroutineScope {
+                    batch.map { idx ->
+                        async(Dispatchers.IO) {
+                            runCatching { bridge.runLatency(idx, url) }.getOrElse {
+                                LatencyResult(1, 0, listOf(LatencySample(false, null, null, null, "无法访问探测地址")))
+                            }
+                        }
+                    }.awaitAll()
                 }
+                if (epoch != interruption) continue
+                batch.zip(results).forEach { (idx, latency) -> merge(idx) { it.copy(latency = latency) } }
+                done += batch.size
+                break
             }
-        }
-        done++
-        setRunning(stage, null, "", done, total, null)
-        return done
-    }
-
-    /** 视频复测：同一档约 30 秒样片，逐片下载 + 缓冲模拟。 */
-    private suspend fun runVideoStage(targets: Set<Int>) {
-        val st = _state.value
-        val url = st.settings.hlsUrl
-        val bitrate = st.settings.videoBitrateKbps.toLong()
-        var done = 0
-        for (idx in targets) {
-            if (userStopped) break
-            if (!budgetLeft(80L * 1000 * 1000)) { noteBudget(); return }
-            val name = nodeName(idx)
-            setRunning(Stage.VIDEO, idx, name, done, targets.size, LiveInfo(phase = "读取清单"))
-            val prog = Progress()
-            startLive(prog)
-            val r = withContext(Dispatchers.IO) {
-                runCatching { bridge.runHls(idx, url, bitrate, 80L * 1000 * 1000, 30, prog) }
-            }
-            stopLive()
-            r.onSuccess { h ->
-                addBytes(h.bytesTotal)
-                val sim = if (h.segments.isNotEmpty()) {
-                    val out = BufferSim.simulate(
-                        manifestLoadSec = h.manifestMs / 1000.0,
-                        segments = h.segments.map { it.extinfSec to it.dlSec },
-                    )
-                    VideoSimData(out.started, out.startupWaitSec, out.stallCount, out.stallSec, out.mediaSec, out.stallRatio)
-                } else null
-                merge(idx) { it.copy(video = h, sim = sim) }
-            }
-            done++
-            setRunning(Stage.VIDEO, null, "", done, targets.size, null)
         }
     }
 
-    // ---- 辅助 -------------------------------------------------------------
+    private fun budgetEnd() = Phase.Finished("本轮流量预算已用完，可调整预算后补测")
 
-    private fun budgetLeft(nextMax: Long): Boolean =
-        _state.value.totalBytes + nextMax <= _state.value.budgetBytes
-
-    private fun noteBudget() {
-        _state.update {
-            it.copy(phase = Phase.Finished("达到流量预算，剩余节点未测。可在设置中调整预算后手动补测"))
+    private suspend fun measure(stage: Stage, targets: List<Int>): Boolean {
+        for ((done, idx) in targets.withIndex()) {
+            while (true) {
+                awaitReady()
+                val st = _state.value
+                val limit = stage.byteLimit(st.budgetBytes - st.totalBytes)
+                if (limit <= 0) return false
+                val epoch = interruption
+                val prog = Progress()
+                setRunning(stage, idx, nodeName(idx), done, targets.size, LiveInfo(phase = "连接中"))
+                startLive(prog)
+                val prev = st.results[idx] ?: NodeResults()
+                val result = try {
+                    withContext(Dispatchers.IO) { probe(stage, idx, limit, prog, prev, st.settings) }
+                } finally {
+                    stopLive()
+                    // 失败、中断和重试都消耗预算。以 Go 读取的实际字节为准。
+                    addBytes(prog.bytes())
+                }
+                if (epoch != interruption) continue
+                merge(idx) { result }
+                break
+            }
         }
+        return true
+    }
+
+    private fun probe(
+        stage: Stage, idx: Int, limit: Long, prog: Progress,
+        prev: NodeResults, settings: BenchSettings,
+    ): NodeResults {
+        if (stage == Stage.VIDEO) {
+            val h = runCatching {
+                bridge.runHls(idx, settings.hlsUrl, settings.videoBitrateKbps.toLong(), limit, 30, prog)
+            }.getOrElse { HlsResult(0, 0, emptyList(), prog.bytes(), 0.0, "请检查视频源地址") }
+            val sim = if (h.finished) {
+                val out = BufferSim.simulate(h.manifestMs / 1000.0, h.segments.map { it.extinfSec to it.dlSec })
+                VideoSimData(out.started, out.startupWaitSec, out.stallCount, out.stallSec, out.mediaSec, out.stallRatio)
+            } else null
+            return prev.copy(video = h, sim = sim)
+        }
+        val warmup = if (stage == Stage.SUSTAIN) 1_000L else 0L
+        val window = if (stage == Stage.SUSTAIN) 8_000L else 2_000L
+        val d = runCatching {
+            bridge.runDownload(idx, settings.downloadUrl, warmup, window, limit, prog)
+        }.getOrElse {
+            DownloadResult(0, 0, 0, 0, 0, emptyList(), false, null, "请检查下载地址", warmup)
+        }
+        return if (stage == Stage.QUICK) prev.copy(quick = d) else prev.copy(sustain = d)
     }
 
     private fun addBytes(n: Long) {
@@ -548,6 +447,7 @@ class BenchViewModel(private val app: Application) : ViewModel() {
             .map { it.key }
 
     override fun onCleared() {
+        cm.unregisterNetworkCallback(monitor)
         bridge.close()
         super.onCleared()
     }

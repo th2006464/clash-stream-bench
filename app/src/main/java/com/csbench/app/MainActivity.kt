@@ -1,7 +1,7 @@
 package com.csbench.app
 
 import android.app.Application
-import android.net.Uri
+import androidx.activity.compose.BackHandler
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -18,7 +18,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -36,8 +36,7 @@ import com.csbench.app.ui.screens.SelectScreen
 import com.csbench.app.ui.screens.SettingsScreen
 import com.csbench.app.ui.theme.CsBenchTheme
 import com.csbench.app.ui.theme.csColors
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -57,9 +56,39 @@ private fun AppScaffold() {
     val context = LocalContext.current
     val vm: BenchViewModel = viewModel(factory = BenchViewModel.factory(context.applicationContext as Application))
     val st by vm.state.collectAsState()
-    var route by remember { mutableStateOf(Route.IMPORT) }
-    var detailIdx by remember { mutableStateOf<Int?>(null) }
-    var pickedUri by remember { mutableStateOf<Uri?>(null) }
+    var route by rememberSaveable { mutableStateOf(Route.IMPORT) }
+    var detailIdx by rememberSaveable { mutableStateOf<Int?>(null) }
+    var returnRoute by rememberSaveable { mutableStateOf(Route.IMPORT) }
+    // 进程重建时订阅不落盘，不能恢复指向旧节点的路由。
+    LaunchedEffect(Unit) {
+        if (!st.imported && route != Route.SETTINGS) {
+            route = Route.IMPORT
+            detailIdx = null
+        }
+        if (!st.imported) returnRoute = Route.IMPORT
+    }
+    fun openSettings() {
+        returnRoute = route
+        route = Route.SETTINGS
+    }
+    fun back() {
+        when (route) {
+            Route.RUN -> when {
+                detailIdx != null -> detailIdx = null
+                st.phase is Phase.Running -> vm.pauseForBack()
+                st.phase is Phase.Paused -> vm.stopRun()
+                st.phase is Phase.ChooseNext -> vm.finishSelection()
+                else -> route = Route.SELECT
+            }
+            Route.SETTINGS -> route = returnRoute
+            Route.SELECT -> route = Route.IMPORT
+            Route.IMPORT -> Unit
+        }
+    }
+    BackHandler(enabled = route != Route.IMPORT) { back() }
+    LaunchedEffect(st.phase is Phase.Running || st.phase is Phase.Paused) {
+        if (st.phase is Phase.Running || st.phase is Phase.Paused) detailIdx = null
+    }
 
     // 首版只在应用可见时测试：退后台取消当前下载并暂停队列
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -73,33 +102,11 @@ private fun AppScaffold() {
 
     // 本地 YAML 文件读取
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        pickedUri = uri
-    }
-    LaunchedEffect(pickedUri) {
-        val uri = pickedUri ?: return@LaunchedEffect
-        pickedUri = null
-        val text = withContext(Dispatchers.IO) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    val cap = 2 * 1024 * 1024
-                    val buf = ByteArray(64 * 1024)
-                    val out = java.io.ByteArrayOutputStream()
-                    var total = 0
-                    while (total <= cap) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        total += n
-                        out.write(buf, 0, n)
-                    }
-                    if (total > cap) null else out.toString("UTF-8")
-                }
-            }.getOrNull()
-        }
-        if (text != null) vm.importContent(text)
+        if (uri != null) vm.importFile(uri)
     }
 
     // 导入成功自动进入选择页
-    LaunchedEffect(st.imported, st.phase) {
+    LaunchedEffect(st.imported, st.phase is Phase.Idle) {
         if (st.imported && route == Route.IMPORT && st.phase is Phase.Idle) {
             route = Route.SELECT
         }
@@ -114,7 +121,7 @@ private fun AppScaffold() {
         when (route) {
             Route.IMPORT -> ImportScreen(
                 vm = vm,
-                onOpenSettings = { route = Route.SETTINGS },
+                onOpenSettings = ::openSettings,
                 onPickFile = { filePicker.launch("*/*") },
                 onImported = { route = Route.SELECT },
             )
@@ -123,22 +130,22 @@ private fun AppScaffold() {
                 onBack = { route = Route.IMPORT },
                 onStarted = { route = Route.RUN },
             )
-            Route.SETTINGS -> SettingsScreen(vm = vm, onBack = { route = Route.IMPORT })
+            Route.SETTINGS -> SettingsScreen(vm = vm, onBack = ::back)
             Route.RUN -> {
                 // 宽窗口：列表 + 详情并排（DESIGN.md「测速流程」）
-                if (wide) {
+                if (wide && st.phase is Phase.Finished) {
                     Row(Modifier.fillMaxSize()) {
                         Column(Modifier.weight(1.2f)) {
                             RunScreen(
                                 vm = vm,
                                 onOpenDetail = { detailIdx = it },
-                                onOpenSettings = { route = Route.SETTINGS },
+                                onBack = ::back,
+                                onOpenSettings = ::openSettings,
                             )
                         }
                         Column(Modifier.weight(1f)) {
-                            detailIdx?.let { idx ->
-                                DetailScreen(vm = vm, idx = idx, onBack = { detailIdx = null })
-                            }
+                            val chosen = detailIdx ?: st.results.keys.minOrNull()
+                            if (chosen != null) DetailScreen(vm, chosen, onBack = ::back)
                         }
                     }
                 } else {
@@ -147,7 +154,8 @@ private fun AppScaffold() {
                         RunScreen(
                             vm = vm,
                             onOpenDetail = { detailIdx = it },
-                            onOpenSettings = { route = Route.SETTINGS },
+                            onBack = ::back,
+                            onOpenSettings = ::openSettings,
                         )
                     } else {
                         DetailScreen(vm = vm, idx = idx, onBack = { detailIdx = null })

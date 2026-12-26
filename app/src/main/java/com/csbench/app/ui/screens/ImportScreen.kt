@@ -12,8 +12,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -70,7 +68,7 @@ fun ImportScreen(
                 style = MaterialTheme.typography.displaySmall,
                 modifier = Modifier.padding(vertical = 24.dp),
             )
-            IconButton(onClick = onOpenSettings) {
+            IconButton(onClick = onOpenSettings, enabled = st.phase !is Phase.Importing) {
                 Icon(Icons.Default.Settings, contentDescription = "设置")
             }
         }
@@ -93,23 +91,22 @@ fun ImportScreen(
                 label = { Text("订阅链接") },
                 visualTransformation = if (showUrl) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
-                    IconButton(onClick = { showUrl = !showUrl }) {
-                        Icon(
-                            if (showUrl) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                            contentDescription = if (showUrl) "隐藏链接" else "显示链接",
-                        )
+                    TextButton(onClick = { showUrl = !showUrl }) {
+                        Text(if (showUrl) "隐藏" else "显示")
                     }
                 },
                 enabled = !importing,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 PrimaryButton(
-                    "拉取订阅",
+                    "导入订阅",
+                    modifier = Modifier.fillMaxWidth(),
                     enabled = !importing && url.isNotBlank(),
                     onClick = { vm.importFromUrl(url) },
                 )
                 SecondaryButton(
                     "选择本地文件",
+                    modifier = Modifier.fillMaxWidth(),
                     enabled = !importing,
                     onClick = onPickFile,
                 )
@@ -129,7 +126,7 @@ fun ImportScreen(
                 )
                 PrimaryButton(
                     "解析粘贴内容",
-                    enabled = !importing && pasteText.contains("proxies"),
+                    enabled = !importing && pasteText.isNotBlank(),
                     onClick = {
                         vm.importContent(pasteText)
                     },

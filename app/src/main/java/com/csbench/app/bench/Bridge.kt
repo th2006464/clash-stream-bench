@@ -49,8 +49,10 @@ class BenchBridge : AutoCloseable {
     ): HlsResult =
         parseHls(session.runHls(index.toLong(), manifestUrl, targetBitrateKbps, maxBytes, maxMediaSec, prog))
 
-    /** 取消当前在途测量；下一次调用使用新的上下文。 */
+    /** 取消当前在途测量；由调度器明确恢复。 */
     fun cancel() = session.cancel()
+
+    fun resume() = session.resume()
 
     override fun close() = session.closeSession()
 }

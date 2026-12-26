@@ -2,6 +2,7 @@ package com.csbench.app.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -33,6 +34,7 @@ import com.csbench.app.ui.components.SectionCard
 import com.csbench.app.ui.theme.csColors
 
 /** 设置：测试源（需自备获准的 HTTPS 源）、档位、单位与预算。不保存任何订阅凭据。 */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(vm: BenchViewModel, onBack: () -> Unit) {
     val st by vm.state.collectAsState()
@@ -74,7 +76,7 @@ fun SettingsScreen(vm: BenchViewModel, onBack: () -> Unit) {
                 OutlinedTextField(
                     value = latencyUrl,
                     onValueChange = { latencyUrl = it },
-                    label = { Text("延迟探测地址（预期 204/2xx）") },
+                    label = { Text("延迟探测地址（预期 HTTP 204）") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
@@ -114,7 +116,7 @@ fun SettingsScreen(vm: BenchViewModel, onBack: () -> Unit) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column {
+                    Column(Modifier.weight(1f)) {
                         Text("以 Mbps 显示", style = MaterialTheme.typography.bodyLarge)
                         Text("1 MB/s = 8 Mbps（十进制）", style = MaterialTheme.typography.bodyMedium, color = csColors().textSecondary)
                     }
@@ -127,7 +129,7 @@ fun SettingsScreen(vm: BenchViewModel, onBack: () -> Unit) {
 
             SectionCard {
                 Text("视频档位", style = MaterialTheme.typography.headlineMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(5_000, 10_000, 20_000).forEach { kbps ->
                         FilterChip(
                             selected = s.videoBitrateKbps == kbps,
