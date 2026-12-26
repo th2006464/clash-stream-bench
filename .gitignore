@@ -1,0 +1,23 @@
+# Gradle
+.gradle/
+build/
+app/build/
+local.properties
+
+# Go / gomobile（CI 会重新构建）
+app/libs/*.aar
+app/libs/*.jar
+
+# 签名（本地与 CI secrets 保管，绝不入库）
+*.jks
+*.keystore
+keystore.properties
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# 产物
+*.apk
+*.aab

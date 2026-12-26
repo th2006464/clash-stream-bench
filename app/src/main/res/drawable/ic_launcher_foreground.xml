@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 仪表盘指针 + 速度刻度的简洁前景 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.5"
+        android:scaleY="0.5"
+        android:translateX="27"
+        android:translateY="27">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M54,16C33,16 16,33 16,54C16,75 33,92 54,92C75,92 92,75 92,54C92,33 75,16 54,16zM54,24C70.5,24 84,37.5 84,54C84,70.5 70.5,84 54,84C37.5,84 24,70.5 24,54C24,37.5 37.5,24 54,24z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M50,50L72,36L58,58L50,50z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M52,20h4v8h-4z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M20,52h8v4h-8z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M80,52h8v4h-8z" />
+    </group>
+</vector>
