@@ -66,6 +66,10 @@ data class BenchUiState(
     val netName: String = "",
     val settings: BenchSettings = BenchSettings(),
     val plan: RunPlan = RunPlan(),
+    val startedAt: Long = 0,
+    val endedAt: Long = 0,
+    val runNetwork: String = "",
+    val runSources: BenchSettings? = null,
 ) {
     val budgetBytes: Long get() = settings.budgetMb * 1_000_000L
     val selectedTestable: List<NodeUi> get() = nodes.filter { it.selected && it.meta.supported }
@@ -74,6 +78,7 @@ data class BenchUiState(
 data class RunPlan(
     val runSustained: Boolean = false,
     val runVideo: Boolean = false,
+    val crossCheck: Boolean = true,
 ) {
     fun candidates(ranked: List<Int>) = Phase.ChooseNext(
         sustainDefault = if (runSustained) ranked.take(3) else emptyList(),
@@ -178,7 +183,7 @@ class BenchViewModel(private val app: Application) : ViewModel() {
         bridge.cancel()
         resumeSignal = null
         stopLive()
-        _state.update { it.copy(phase = Phase.Finished("已停止")) }
+        _state.update { it.copy(endedAt = System.currentTimeMillis(), phase = Phase.Finished("已停止")) }
     }
 
     fun finishSelection() {
@@ -214,7 +219,7 @@ class BenchViewModel(private val app: Application) : ViewModel() {
                     List(bridge.nodeCount()) { i ->
                         val meta = bridge.nodeMeta(i)
                         val announce = ANNOUNCE.matcher(meta.name).find()
-                        NodeUi(meta, meta.supported && !announce, announce)
+                        NodeUi(meta, selected = false, announcement = announce)
                     }
                 }
                 if (nodes.none { it.meta.supported }) {
@@ -244,6 +249,10 @@ class BenchViewModel(private val app: Application) : ViewModel() {
         }
     }
 
+    fun selectNodes(ids: Set<Int>, action: Selection) {
+        _state.update { it.copy(nodes = selectVisible(it.nodes, ids, action)) }
+    }
+
     fun setPlan(plan: RunPlan) {
         _state.update { it.copy(plan = plan) }
     }
@@ -264,11 +273,11 @@ class BenchViewModel(private val app: Application) : ViewModel() {
                     }
                 }
                 val end = block()
-                _state.update { it.copy(phase = end) }
+                _state.update { it.copy(phase = end, endedAt = System.currentTimeMillis()) }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                _state.update { it.copy(phase = Phase.Finished("测量失败，请检查测试源后重试")) }
+                _state.update { it.copy(endedAt = System.currentTimeMillis(), phase = Phase.Finished("测量失败，请检查测试源后重试")) }
             }
         }
     }
@@ -277,15 +286,15 @@ class BenchViewModel(private val app: Application) : ViewModel() {
         val targets = _state.value.selectedTestable.map { it.meta.index }
         if (targets.isEmpty()) return
         runTask {
-            _state.update { it.copy(totalBytes = 0, results = emptyMap()) }
+            _state.update { it.copy(totalBytes = 0, results = targets.associateWith { _ -> NodeResults(dual = it.plan.crossCheck) }, startedAt = System.currentTimeMillis(),
+                endedAt = 0, runNetwork = it.netName, runSources = it.settings) }
             runLatencyStage(targets)
-            val quick = targets.filter { (_state.value.results[it]?.latency?.okCount ?: 0) > 0 }
-            if (quick.isEmpty()) return@runTask Phase.Finished("延迟探测全部失败，请检查测试源或在详情中重试")
-            if (!measure(Stage.QUICK, quick)) return@runTask budgetEnd()
+            // 探测站失效不能阻断带宽测试，所有勾选节点都做有上限的实际下载。
+            if (!measure(Stage.QUICK, targets)) return@runTask budgetEnd()
             val ranked = rankedByQuick()
             val plan = _state.value.plan
             when {
-                ranked.isEmpty() -> Phase.Finished("没有有效的快测样本，请检查下载地址或在详情中补测")
+                ranked.isEmpty() -> Phase.Finished("快测均无有效样本，请点节点查看失败原因或单独测试视频。")
                 plan.runSustained || plan.runVideo -> plan.candidates(ranked)
                 else -> Phase.Finished(null)
             }
@@ -313,7 +322,9 @@ class BenchViewModel(private val app: Application) : ViewModel() {
 
     // 每批最多四个请求。暂停时等本批 IO 全部返回后再恢复，禁止旧请求覆盖暂停状态。
     private suspend fun runLatencyStage(targets: List<Int>) {
-        val url = _state.value.settings.latencyUrl
+        val st = _state.value
+        val config = st.runSources ?: st.settings
+        val urls = sources(config.latencyUrl, config.latencyB, st.plan.crossCheck)
         var done = 0
         for (batch in targets.chunked(4)) {
             while (true) {
@@ -323,9 +334,13 @@ class BenchViewModel(private val app: Application) : ViewModel() {
                 val results = coroutineScope {
                     batch.map { idx ->
                         async(Dispatchers.IO) {
-                            runCatching { bridge.runLatency(idx, url) }.getOrElse {
-                                LatencyResult(1, 0, listOf(LatencySample(false, null, null, null, "无法访问探测地址")))
-                            }
+                            combineLatency(urls.map { url ->
+                                runCatching {
+                                    bridge.runLatency(idx, url, 8_000, if (urls.size == 1) 3 else 2)
+                                }.getOrElse {
+                                    LatencyResult(1, 0, listOf(LatencySample(false, null, null, null, "探测地址无效或受限")))
+                                }
+                            })
                         }
                     }.awaitAll()
                 }
@@ -340,27 +355,41 @@ class BenchViewModel(private val app: Application) : ViewModel() {
     private fun budgetEnd() = Phase.Finished("本轮流量预算已用完，可调整预算后补测")
 
     private suspend fun measure(stage: Stage, targets: List<Int>): Boolean {
+        val initial = _state.value
+        val config = initial.runSources ?: initial.settings
+        val urls = if (stage == Stage.VIDEO) listOf(config.hlsUrl)
+            else sources(config.downloadUrl, config.downloadB, initial.plan.crossCheck)
         for ((done, idx) in targets.withIndex()) {
-            while (true) {
-                awaitReady()
-                val st = _state.value
-                val limit = stage.byteLimit(st.budgetBytes - st.totalBytes)
-                if (limit <= 0) return false
-                val epoch = interruption
-                val prog = Progress()
-                setRunning(stage, idx, nodeName(idx), done, targets.size, LiveInfo(phase = "连接中"))
-                startLive(prog)
-                val prev = st.results[idx] ?: NodeResults()
-                val result = try {
-                    withContext(Dispatchers.IO) { probe(stage, idx, limit, prog, prev, st.settings) }
-                } finally {
-                    stopLive()
-                    // 失败、中断和重试都消耗预算。以 Go 读取的实际字节为准。
-                    addBytes(prog.bytes())
+            for ((sourceIndex, url) in urls.withIndex()) {
+                while (true) {
+                    awaitReady()
+                    val st = _state.value
+                    val limit = stage.byteLimit(st.budgetBytes - st.totalBytes)
+                    if (limit <= 0) return false
+                    val epoch = interruption
+                    val prog = Progress()
+                    val suffix = if (urls.size == 2) " · 源 ${if (sourceIndex == 0) "A" else "B"}" else ""
+                    setRunning(stage, idx, nodeName(idx) + suffix, done * urls.size + sourceIndex, targets.size * urls.size, LiveInfo(phase = "连接中"))
+                    startLive(prog)
+                    val prev = st.results[idx] ?: NodeResults()
+                    val result = try {
+                        withContext(Dispatchers.IO) { probe(stage, idx, limit, prog, prev, config, url, sourceIndex) }
+                    } finally {
+                        stopLive()
+                        // 失败、中断和重试都消耗预算。以 Go 读取的实际字节为准。
+                        addBytes(prog.bytes())
+                    }
+                    if (epoch != interruption) continue
+                    // 只有新样本真正返回才替换旧结果，预算耗尽或中断时保留上一轮。
+                    merge(idx) {
+                        when {
+                            sourceIndex > 0 || stage == Stage.VIDEO -> result
+                            stage == Stage.QUICK -> result.copy(quickB = null, dual = urls.size == 2)
+                            else -> result.copy(sustainB = null, dual = urls.size == 2)
+                        }
+                    }
+                    break
                 }
-                if (epoch != interruption) continue
-                merge(idx) { result }
-                break
             }
         }
         return true
@@ -368,7 +397,7 @@ class BenchViewModel(private val app: Application) : ViewModel() {
 
     private fun probe(
         stage: Stage, idx: Int, limit: Long, prog: Progress,
-        prev: NodeResults, settings: BenchSettings,
+        prev: NodeResults, settings: BenchSettings, url: String, sourceIndex: Int,
     ): NodeResults {
         if (stage == Stage.VIDEO) {
             val h = runCatching {
@@ -383,11 +412,16 @@ class BenchViewModel(private val app: Application) : ViewModel() {
         val warmup = if (stage == Stage.SUSTAIN) 1_000L else 0L
         val window = if (stage == Stage.SUSTAIN) 8_000L else 2_000L
         val d = runCatching {
-            bridge.runDownload(idx, settings.downloadUrl, warmup, window, limit, prog)
+            bridge.runDownload(idx, url, warmup, window, limit, prog)
         }.getOrElse {
             DownloadResult(0, 0, 0, 0, 0, emptyList(), false, null, "请检查下载地址", warmup)
         }
-        return if (stage == Stage.QUICK) prev.copy(quick = d) else prev.copy(sustain = d)
+        return when {
+            stage == Stage.QUICK && sourceIndex == 0 -> prev.copy(quick = d)
+            stage == Stage.QUICK -> prev.copy(quickB = d)
+            sourceIndex == 0 -> prev.copy(sustain = d)
+            else -> prev.copy(sustainB = d)
+        }
     }
 
     private fun addBytes(n: Long) {
@@ -442,8 +476,8 @@ class BenchViewModel(private val app: Application) : ViewModel() {
     /** 按快测均速排序的节点索引（降序，仅有效样本）。 */
     fun rankedByQuick(): List<Int> =
         _state.value.results.entries
-            .filter { it.value.quick?.avgMBs != null }
-            .sortedByDescending { it.value.quick!!.avgMBs!! }
+            .filter { it.value.quickCheck.avgMBs != null }
+            .sortedByDescending { it.value.quickCheck.avgMBs!! }
             .map { it.key }
 
     override fun onCleared() {

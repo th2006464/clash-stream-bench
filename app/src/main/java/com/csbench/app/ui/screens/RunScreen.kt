@@ -1,6 +1,8 @@
 package com.csbench.app.ui.screens
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -37,7 +39,9 @@ import androidx.compose.ui.unit.dp
 import com.csbench.app.bench.BenchViewModel
 import com.csbench.app.bench.Format
 import com.csbench.app.bench.Phase
-import com.csbench.app.data.DownloadResult
+import com.csbench.app.bench.reading
+import com.csbench.app.bench.sources
+import com.csbench.app.data.NodeResults
 import com.csbench.app.ui.components.PrimaryButton
 import com.csbench.app.ui.components.RowKV
 import com.csbench.app.ui.components.SectionCard
@@ -68,8 +72,10 @@ fun RunScreen(
     val order = if (active) SortMode.SUB else sort
     val entries = remember(st.results, order) { sortedEntries(st, order) }
     val commonMax = remember(entries) {
-        entries.maxOfOrNull { (_, r) -> bestDownload(r.quick, r.sustain)?.peakBytesPerSec ?: 0L } ?: 0L
+        entries.maxOfOrNull { (_, r) -> r.reading.peak ?: 0L } ?: 0L
     }
+    val seconds = remember(entries) { entries.maxOfOrNull { it.second.reading.chart.size } ?: 0 }
+    val fastest = remember(entries) { entries.maxOfOrNull { it.second.reading.avgMBs ?: 0.0 } ?: 0.0 }
     Column(Modifier.fillMaxSize()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -115,6 +121,7 @@ fun RunScreen(
                 }
             }
             if (entries.isNotEmpty() && !active) {
+                item { ReportButton(st, entries, sort.label) }
                 item {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SortMode.entries.forEach { m ->
@@ -124,7 +131,7 @@ fun RunScreen(
                 }
             }
             itemsIndexed(entries, key = { _, (idx, _) -> idx }) { _, (idx, res) ->
-                ResultRow(vm, idx, st.nodes.getOrNull(idx)?.meta?.name ?: "#$idx", res, commonMax, onOpenDetail)
+                ResultRow(vm, idx, st.nodes.getOrNull(idx)?.meta?.name ?: "#$idx", res, commonMax, seconds, fastest, onOpenDetail)
             }
         }
     }
@@ -167,7 +174,9 @@ private fun ChooseNextCard(vm: BenchViewModel, p: Phase.ChooseNext) {
     var sustain by remember(p) { mutableStateOf(p.sustainDefault.toSet()) }
     var video by remember(p) { mutableStateOf(p.videoDefault.toSet()) }
     val candidates = vm.rankedByQuick()
-    val amount = sustain.size * 64 + video.size * 80
+    val config = st.runSources ?: st.settings
+    val perNode = 64 * sources(config.downloadUrl, config.downloadB, st.plan.crossCheck).size
+    val amount = sustain.size * perNode + video.size * 80
     val left = (st.budgetBytes - st.totalBytes).coerceAtLeast(0)
     LazyColumn(
         Modifier.fillMaxSize(),
@@ -190,7 +199,7 @@ private fun ChooseNextCard(vm: BenchViewModel, p: Phase.ChooseNext) {
             }
         }
         if (st.plan.runSustained) {
-            item { Text("持续下载 · 每节点最多 64 MB", style = MaterialTheme.typography.bodyLarge) }
+            item { Text("持续下载 · 每节点最多 $perNode MB", style = MaterialTheme.typography.bodyLarge) }
             itemsIndexed(candidates, key = { _, idx -> "download$idx" }) { _, idx ->
                 CandidateRow(vm, idx, idx in sustain) { sustain = if (it) sustain + idx else sustain - idx }
             }
@@ -228,6 +237,21 @@ private fun FinishedCard(vm: BenchViewModel, p: Phase.Finished) {
         p.summary?.let {
             Text(it, style = MaterialTheme.typography.bodyLarge, color = csColors().textSecondary)
         }
+        val st = vm.state.value
+        val readings = remember(st.results) { st.results.values.map { it.reading } }
+        val success = readings.count { it.avgMBs != null }
+        val both = readings.count { it.primary != null && it.secondary != null }
+        RowKV("下载成功", "$success / ${st.results.size} 个节点")
+        if (st.plan.crossCheck) {
+            RowKV("双源有效", "$both 个节点")
+            val a = readings.count { it.primary != null }
+            val b = readings.count { it.secondary != null }
+            RowKV("下载有效", "A  $a 个  ·  B  $b 个")
+            Text("均速取有效源平均值。较快源达到另一源的 2 倍时标注差异。", style = MaterialTheme.typography.bodyMedium, color = csColors().textSecondary)
+        }
+        if (st.results.values.any { it.latency?.okCount == 0 && it.reading.avgMBs != null }) {
+            Text("部分节点的延迟探测失败，但实际下载成功。仍可点开节点测试视频。", color = csColors().textSecondary)
+        }
         RowKV("本轮用量", Format.bytes(vm.state.value.totalBytes))
         RowKV("预算", "${vm.state.value.settings.budgetMb} MB")
     }
@@ -240,16 +264,22 @@ private fun ResultRow(
     name: String,
     res: com.csbench.app.data.NodeResults,
     commonMax: Long,
+    seconds: Int,
+    fastest: Double,
     onOpenDetail: (Int) -> Unit,
 ) {
     val c = csColors()
-    val dl = bestDownload(res.quick, res.sustain)
+    val dl = res.reading
     SectionCard {
         Column(
             Modifier.fillMaxWidth()
                 .clickable(enabled = vm.state.value.phase is Phase.Finished) { onOpenDetail(idx) },
         ) {
-            Row(
+            val largeText = androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.4f
+            if (largeText) {
+                Text(name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                Text(speedLabel(res, vm), style = MaterialTheme.typography.headlineMedium)
+            } else Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
@@ -265,35 +295,51 @@ private fun ResultRow(
                     style = MaterialTheme.typography.headlineMedium.copy(fontFeatureSettings = "tnum"),
                 )
             }
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                SpeedSparkline(
-                    perSecond = dl?.perSecond ?: emptyList(),
+            if (dl.avgMBs != null && fastest > 0) {
+                val ratio = (dl.avgMBs / fastest).toFloat().coerceIn(0f, 1f)
+                Canvas(Modifier.fillMaxWidth().padding(vertical = 8.dp).height(5.dp)) {
+                    drawRect(c.textSecondary.copy(alpha = .14f))
+                    drawRect(c.accent, size = size.copy(width = size.width * ratio))
+                }
+            }
+            Column(Modifier.fillMaxWidth()) {
+                if (dl.chart.isNotEmpty()) SpeedSparkline(
+                    perSecond = dl.chart,
                     maxY = commonMax,
-                    modifier = Modifier.weight(1f),
+                    slots = seconds,
+                    modifier = Modifier.fillMaxWidth(),
                 )
+                if (dl.avgMBs != null && dl.chart.isEmpty()) {
+                    Text("不足 1 秒，暂无逐秒曲线", style = MaterialTheme.typography.bodyMedium, color = c.textSecondary)
+                }
                 Text(
                     videoLabel(res),
                     style = MaterialTheme.typography.bodyMedium,
                     color = if ((res.sim?.stallSec ?: 0.0) > 0.0) c.warn else c.textSecondary,
                 )
             }
-            // 次行摘要：可用性 / 未完成原因
+            if (res.dual && dl.avgMBs != null) {
+                val a = Format.speed(dl.primary?.avgMBs?.times(1e6), stUnit(vm))
+                val b = Format.speed(dl.secondary?.avgMBs?.times(1e6), stUnit(vm))
+                Text("A  $a   ·   B  $b   ·   ${dl.label}", style = MaterialTheme.typography.bodyMedium,
+                    color = if (dl.label == "双源有效") c.textSecondary else c.warn)
+            }
             val lat = res.latency
             val sub = buildString {
                 if (lat != null) {
-                    append("可用性 ${Format.pct(lat.availability)}")
+                    append("探测 ${lat.okCount}/${lat.attempts} · ${Format.pct(lat.availability)}")
                     lat.medTtfb?.let { append(" · TTFB $it ms") }
                 }
-                if (dl != null) append(if (dl === res.sustain) " · 持续下载" else " · 快测")
+                if (dl.avgMBs != null) append(if (dl.sustained) " · 持续下载" else " · 快测")
                 if (res.video?.aborted != null) append(" · ${res.video.aborted}")
                 else if (res.sim != null && res.video != null && !res.video.finished) append(" · 视频未完成")
-                if (res.sustain?.tooShort == true) append(" · 持续样本不足")
-                if (dl == null && res.quick != null) append(" · 快测无有效数据")
-                if (lat != null && lat.okCount == 0) append(" · 延迟全失败")
+                if (!dl.sustained && listOfNotNull(res.sustain, res.sustainB).any { it.avgMBs != null && it.tooShort }) append(" · 持续样本不足")
+                if (dl.avgMBs == null && res.quick != null) append(" · ${res.quick.err ?: res.quick.invalid ?: "快测无有效数据"}")
+                if (lat != null && lat.okCount == 0) {
+                    val reason = lat.samples.firstOrNull()?.err ?: "延迟探测失败"
+                    if (dl.avgMBs != null) append(" · 探测失败但下载可用")
+                    else if (reason != res.quick?.err) append(" · $reason")
+                }
             }
             if (sub.isNotEmpty()) {
                 Text(sub, style = MaterialTheme.typography.bodyMedium, color = c.textSecondary)
@@ -306,8 +352,8 @@ private fun stUnit(vm: BenchViewModel): Boolean = vm.state.value.settings.unitMb
 
 private fun speedLabel(res: com.csbench.app.data.NodeResults, vm: BenchViewModel): String {
     val mbps = stUnit(vm)
-    val d = bestDownload(res.quick, res.sustain)
-    return Format.speed(d?.avgMBs?.times(1_000_000.0), mbps)
+    val d = res.reading
+    return Format.speed(d.avgMBs?.times(1_000_000.0), mbps)
 }
 
 private fun videoLabel(res: com.csbench.app.data.NodeResults): String {
@@ -321,10 +367,6 @@ private fun videoLabel(res: com.csbench.app.data.NodeResults): String {
     }
 }
 
-/** 首选持续下载的读数；否则用快测。 */
-internal fun bestDownload(quick: DownloadResult?, sustain: DownloadResult?): DownloadResult? =
-    sustain?.takeIf { !it.tooShort && it.avgMBs != null } ?: quick?.takeIf { it.avgMBs != null }
-
 /** 排序：订阅顺序 / 按下载均速 / 视频体验（卡顿↑，等待↑，均速↓）。未完成分组在后。 */
 private fun sortedEntries(
     st: com.csbench.app.bench.BenchUiState,
@@ -335,13 +377,13 @@ private fun sortedEntries(
         .map { it.key to it.value }
     return when (sort) {
         SortMode.SUB -> all.sortedBy { it.first }
-        SortMode.DOWNLOAD -> all.sortedByDescending { bestDownload(it.second.quick, it.second.sustain)?.avgMBs ?: -1.0 }
+        SortMode.DOWNLOAD -> all.sortedByDescending { it.second.reading.avgMBs ?: -1.0 }
         SortMode.VIDEO -> {
             val (done, rest) = all.partition { it.second.sim?.started == true && it.second.video?.finished == true }
             val sortedDone = done.sortedWith(
                 compareBy<Pair<Int, com.csbench.app.data.NodeResults>> { it.second.sim!!.stallSec }
                     .thenBy { it.second.sim!!.startupWaitSec ?: Double.MAX_VALUE }
-                    .thenByDescending { bestDownload(it.second.quick, it.second.sustain)?.avgMBs ?: -1.0 },
+                    .thenByDescending { it.second.reading.avgMBs ?: -1.0 },
             )
             sortedDone + rest.sortedBy { it.first }
         }

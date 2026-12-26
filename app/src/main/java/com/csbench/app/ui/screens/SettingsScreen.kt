@@ -29,6 +29,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.csbench.app.bench.BenchViewModel
+import com.csbench.app.bench.sourceHost
 import com.csbench.app.ui.components.RowKV
 import com.csbench.app.ui.components.SectionCard
 import com.csbench.app.ui.theme.csColors
@@ -41,6 +42,10 @@ fun SettingsScreen(vm: BenchViewModel, onBack: () -> Unit) {
     val s = st.settings
     var latencyUrl by remember(s.latencyUrl) { mutableStateOf(s.latencyUrl) }
     var downloadUrl by remember(s.downloadUrl) { mutableStateOf(s.downloadUrl) }
+    var latencyB by remember(s.latencyB) { mutableStateOf(s.latencyB) }
+    var downloadB by remember(s.downloadB) { mutableStateOf(s.downloadB) }
+    val validSources = listOf(latencyUrl, latencyB, downloadUrl, downloadB).all { sourceHost(it) != null } &&
+        sourceHost(latencyUrl) != sourceHost(latencyB) && sourceHost(downloadUrl) != sourceHost(downloadB)
     var hlsUrl by remember(s.hlsUrl) { mutableStateOf(s.hlsUrl) }
 
     Column(
@@ -66,27 +71,30 @@ fun SettingsScreen(vm: BenchViewModel, onBack: () -> Unit) {
             Modifier.padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {
+            UpdateCard()
             SectionCard {
                 Text("测试源", style = MaterialTheme.typography.headlineMedium)
                 Text(
-                    "正式对比请使用自有或获准的 HTTPS 测试源。默认使用 Cloudflare 公共测速端点与 Apple 公开 HLS 示例。",
+                    "正式对比请使用自有或获准的 HTTPS 测试源。默认用 Cloudflare、Google 探测延迟，用 OVH、Hetzner 测下载。HLS 共用一份样片。修改后从下一轮生效。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = csColors().textSecondary,
                 )
                 OutlinedTextField(
                     value = latencyUrl,
                     onValueChange = { latencyUrl = it },
-                    label = { Text("延迟探测地址（预期 HTTP 204）") },
+                    label = { Text("A · 延迟探测地址") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
                 OutlinedTextField(
                     value = downloadUrl,
                     onValueChange = { downloadUrl = it },
-                    label = { Text("大文件下载地址（不可压缩）") },
+                    label = { Text("A · 下载地址") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
+                OutlinedTextField(latencyB, { latencyB = it }, Modifier.fillMaxWidth(), label = { Text("B · 延迟探测地址") }, singleLine = true)
+                OutlinedTextField(downloadB, { downloadB = it }, Modifier.fillMaxWidth(), label = { Text("B · 下载地址") }, singleLine = true)
                 OutlinedTextField(
                     value = hlsUrl,
                     onValueChange = { hlsUrl = it },
@@ -94,14 +102,20 @@ fun SettingsScreen(vm: BenchViewModel, onBack: () -> Unit) {
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
+                if (!validSources || sourceHost(hlsUrl) == null) {
+                    Text("请使用 HTTPS，A、B 同类测试源要选不同主机。", color = csColors().warn)
+                }
                 com.csbench.app.ui.components.PrimaryButton(
                     "保存测试源",
+                    enabled = validSources && sourceHost(hlsUrl) != null,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
                         vm.updateSettings {
                             it.copy(
                                 latencyUrl = latencyUrl.trim(),
                                 downloadUrl = downloadUrl.trim(),
+                                latencyB = latencyB.trim(),
+                                downloadB = downloadB.trim(),
                                 hlsUrl = hlsUrl.trim(),
                             )
                         }

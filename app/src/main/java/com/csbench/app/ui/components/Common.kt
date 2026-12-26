@@ -142,6 +142,7 @@ fun SpeedSparkline(
     modifier: Modifier = Modifier,
     lineColor: Color? = null,
     accent: Boolean = false,
+    slots: Int = perSecond.size,
 ) {
     val c = csColors()
     val color = lineColor ?: (if (accent) c.accent else c.textPrimary)
@@ -156,7 +157,7 @@ fun SpeedSparkline(
     ) {
         if (perSecond.isEmpty() || maxY <= 0) return@Canvas
         val n = perSecond.size
-        val stepX = size.width / n.coerceAtLeast(1)
+        val stepX = size.width / slots.coerceAtLeast(n)
         var x0 = 0.5f * stepX
         var y0 = (1f - (perSecond[0].toFloat() / maxY)).coerceIn(0f, 1f) * size.height
         if (n == 1) drawCircle(color, 3.dp.toPx(), Offset(x0, y0.coerceIn(3.dp.toPx(), size.height - 3.dp.toPx())))
@@ -172,6 +173,9 @@ fun SpeedSparkline(
             )
             x0 = x1
             y0 = y1
+        }
+        perSecond.forEachIndexed { i, value ->
+            if (value == 0L) drawCircle(c.warn, 3.dp.toPx(), Offset((i + 0.5f) * stepX, size.height - 3.dp.toPx()))
         }
     }
 }

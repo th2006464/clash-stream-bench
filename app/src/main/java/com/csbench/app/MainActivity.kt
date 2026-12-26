@@ -41,6 +41,9 @@ import com.csbench.app.ui.theme.csColors
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            java.io.File(cacheDir, "updates").listFiles()?.forEach { it.delete() }
+        }
         setContent {
             CsBenchTheme {
                 AppScaffold()

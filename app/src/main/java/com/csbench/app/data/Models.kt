@@ -18,6 +18,7 @@ data class LatencySample(
     val ttfbMs: Long?,
     val status: Int?,
     val err: String?,
+    val source: String = "A",
 ) {
     /** 首字节时间（毫秒）。 */
     val ttfb: Long? get() = ttfbMs
@@ -128,6 +129,9 @@ data class NodeResults(
     val sustain: DownloadResult? = null,
     val video: HlsResult? = null,
     val sim: VideoSimData? = null,
+    val quickB: DownloadResult? = null,
+    val sustainB: DownloadResult? = null,
+    val dual: Boolean = false,
 )
 
 // ---- JSON 解析（bridge 返回） -------------------------------------------

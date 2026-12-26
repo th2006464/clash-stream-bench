@@ -10,6 +10,7 @@ package bridge
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,11 +19,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter"
@@ -36,7 +39,7 @@ const (
 
 	manifestLimit     = 512 * 1024
 	segFirstByteWait  = 15 * time.Second
-	userAgent         = "csbench/0.1 (+https://github.com/th2006464/clash-stream-bench)"
+	userAgent         = "csbench/0.2 (+https://github.com/th2006464/clash-stream-bench)"
 	protoWhitelistFmt = "vless, vmess, trojan, ss, http, socks5"
 )
 
@@ -239,7 +242,7 @@ func (s *Session) Import(content string) (int64, error) {
 				break
 			}
 			m["type"] = proto
-			p, err := adapter.ParseProxy(m)
+			p, err := adapter.ParseProxy(m, adapter.WithDialerForAPI(proxyDialer{}))
 			if err != nil {
 				n.reason = "节点参数无效或协议组合不支持"
 				break
@@ -296,21 +299,40 @@ func validateServer(m map[string]any) string {
 		}
 		return ""
 	}
-	ips, err := net.LookupIP(server)
-	if err != nil || len(ips) == 0 {
-		return "" // 解析失败不拦截
+	// 只在实际测试勾选的节点时查询 DNS，不在导入时逐个解析。
+	if strings.EqualFold(strings.TrimSuffix(server, "."), "localhost") {
+		return "服务器地址不是公网地址"
 	}
-	for _, ip := range ips {
-		if isPublicIP(ip) {
-			return ""
+	return ""
+}
+
+// 只负责从手机连接代理入口。保留 Mihomo 对出站协议和测速站域名的处理。
+// net.Dialer 通过 Android 系统解析入口地址，连接前校验每个实际候选 IP。
+type proxyDialer struct{}
+
+var errNonPublic = errors.New("节点地址不是公网地址")
+
+func (proxyDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	d := net.Dialer{Control: func(_, addr string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil || !isPublicIP(net.ParseIP(host)) {
+			return errNonPublic
 		}
-	}
-	return "服务器地址不是公网地址"
+		return nil
+	}}
+	return d.DialContext(ctx, network, address)
+}
+
+func (proxyDialer) ListenPacket(context.Context, string, string, netip.AddrPort) (net.PacketConn, error) {
+	return nil, errors.New("仅支持 TCP 测量")
 }
 
 func isPublicIP(ip net.IP) bool {
-	return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast())
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return false
+	}
+	v4 := ip.To4()
+	return v4 == nil || (v4[0] != 0 && v4[0] < 224 && !(v4[0] == 100 && v4[1]&192 == 64))
 }
 
 func looksLikeBase64Links(s string) bool {
@@ -331,7 +353,22 @@ func looksLikeBase64Links(s string) bool {
 // 网络错误可能包含完整 URL、查询参数或节点凭据。只返回可公开的类别。
 func trimErr(err error) string {
 	var netErr net.Error
+	var dnsErr *net.DNSError
+	var verifyErr *tls.CertificateVerificationError
+	var rootsErr x509.UnknownAuthorityError
 	switch {
+	case errors.Is(err, errNonPublic):
+		return errNonPublic.Error()
+	case errors.As(err, &dnsErr):
+		return "节点域名解析失败"
+	case errors.As(err, &verifyErr), errors.As(err, &rootsErr):
+		return "TLS 证书校验失败"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "节点拒绝连接"
+	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
+		return "网络或节点不可达"
+	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, io.EOF):
+		return "连接被关闭，请核对节点协议和认证"
 	case errors.Is(err, context.Canceled):
 		return "已停止"
 	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
@@ -418,6 +455,17 @@ func checkTestURL(raw string) (*url.URL, error) {
 
 // ---- 延迟测量 ---------------------------------------------------------
 
+// 204 探测站必须返回 204；自定义轻量 HTTPS 探测源也可返回非网页的 2xx。
+func validLatencyResponse(resp *http.Response) bool {
+	if resp.StatusCode == http.StatusNoContent {
+		return true
+	}
+	if strings.HasSuffix(strings.TrimRight(resp.Request.URL.Path, "/"), "generate_204") {
+		return false
+	}
+	return resp.StatusCode >= 200 && resp.StatusCode < 300 && !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "html")
+}
+
 // RunLatency 对节点 i 执行 attempts 次独立新连接的 HTTPS 小请求。
 // 每次新建 Transport，采 TLS 握手与首字节时间；成功与否分列。
 func (s *Session) RunLatency(i int64, testURL string, timeoutMs, attempts int64) (string, error) {
@@ -479,7 +527,10 @@ func (s *Session) RunLatency(i int64, testURL string, timeoutMs, attempts int64)
 			if derr == nil {
 				// 延迟探测只读响应头，避免把意外的大文件算入本轮流量。
 				resp.Body.Close()
-				smp.OK = resp.StatusCode == http.StatusNoContent
+				smp.OK = validLatencyResponse(resp)
+				if !smp.OK {
+					smp.Err = "探测源响应异常"
+				}
 				smp.Status = resp.StatusCode
 				if !firstByte.IsZero() {
 					smp.TtfbMs = firstByte.Sub(t0).Milliseconds()
