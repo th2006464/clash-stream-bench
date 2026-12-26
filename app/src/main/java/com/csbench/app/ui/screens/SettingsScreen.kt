@@ -142,6 +142,28 @@ fun SettingsScreen(vm: BenchViewModel, onBack: () -> Unit) {
             }
 
             SectionCard {
+                Text("保存配置", style = MaterialTheme.typography.headlineMedium)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("导入后自动保存", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "订阅经本机 Android Keystore 加密后存入应用私有目录，不参与系统备份。可在导入页删除。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = csColors().textSecondary,
+                        )
+                    }
+                    Switch(
+                        checked = s.autoSaveConfigs,
+                        onCheckedChange = { vm.updateSettings { it.copy(autoSaveConfigs = it.autoSaveConfigs.not()) } },
+                    )
+                }
+            }
+
+            SectionCard {
                 Text("视频档位", style = MaterialTheme.typography.headlineMedium)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(5_000, 10_000, 20_000).forEach { kbps ->

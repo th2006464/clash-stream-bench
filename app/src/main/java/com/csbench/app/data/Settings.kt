@@ -21,6 +21,7 @@ data class BenchSettings(
     val videoBitrateKbps: Int = 10_000,
     val unitMbps: Boolean = false,
     val budgetMb: Int = 400,
+    val autoSaveConfigs: Boolean = true,
 ) {
     val videoBitrateLabel: String get() = "${videoBitrateKbps / 1000} Mbps"
 }
@@ -34,6 +35,7 @@ object SettingsStore {
     private val K_BITRATE = intPreferencesKey("video_bitrate_kbps")
     private val K_UNIT = booleanPreferencesKey("unit_mbps")
     private val K_BUDGET = intPreferencesKey("budget_mb")
+    private val K_AUTOSAVE = booleanPreferencesKey("auto_save_configs")
 
     // 只迁移旧版自带地址。手动设置过的其他地址照常保留。
     private fun downloadUrl(p: androidx.datastore.preferences.core.Preferences): String {
@@ -53,6 +55,7 @@ object SettingsStore {
                 videoBitrateKbps = p[K_BITRATE] ?: 10_000,
                 unitMbps = p[K_UNIT] ?: false,
                 budgetMb = p[K_BUDGET] ?: 400,
+                autoSaveConfigs = p[K_AUTOSAVE] ?: true,
             )
         }
 
@@ -67,6 +70,7 @@ object SettingsStore {
                 videoBitrateKbps = p[K_BITRATE] ?: 10_000,
                 unitMbps = p[K_UNIT] ?: false,
                 budgetMb = p[K_BUDGET] ?: 400,
+                autoSaveConfigs = p[K_AUTOSAVE] ?: true,
             )
             val next = transform(cur)
             p[K_LATENCY] = next.latencyUrl
@@ -77,6 +81,7 @@ object SettingsStore {
             p[K_BITRATE] = next.videoBitrateKbps
             p[K_UNIT] = next.unitMbps
             p[K_BUDGET] = next.budgetMb
+            p[K_AUTOSAVE] = next.autoSaveConfigs
         }
     }
 }

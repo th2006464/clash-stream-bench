@@ -33,4 +33,9 @@ object Format {
         if (v == null) "—" else String.format(Locale.US, "%.1f%%", v * 100.0)
 
     fun pct(v: Double): String = String.format(Locale.US, "%.0f%%", v * 100.0)
+
+    private val dateTimeFmt =
+        java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+
+    fun date(epochMs: Long): String = dateTimeFmt.format(java.util.Date(epochMs))
 }

@@ -3,6 +3,7 @@ package bridge
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 const sampleYaml = `
@@ -69,5 +70,49 @@ func TestImportRejectsMissingProxies(t *testing.T) {
 	}
 	if _, err := s.Import("a: 1"); err == nil {
 		t.Fatal("want error for yaml without proxies")
+	}
+}
+
+func TestImportRejectsKcptunPlugin(t *testing.T) {
+	s := NewSession()
+	_, err := s.Import(`
+proxies:
+  - name: "ss kcptun"
+    type: ss
+    server: example.jp
+    port: 8388
+    cipher: aes-256-gcm
+    password: "pw"
+    plugin: kcptun
+    plugin-opts:
+      mode: fast2
+`)
+	if err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	info := s.NodeInfoJSON(0)
+	if !strings.Contains(info, "kcptun") {
+		t.Fatalf("kcptun node should be rejected with explicit reason, got %s", info)
+	}
+}
+
+func TestRefineTimeoutPhase(t *testing.T) {
+	t1, t2, t3 := time.Unix(1, 0), time.Unix(2, 0), time.Unix(3, 0)
+	cases := []struct {
+		name                  string
+		err                   string
+		tlsStart, tlsDone, fb time.Time
+		want                  string
+	}{
+		{"dial", "请求超时", time.Time{}, time.Time{}, time.Time{}, "连接节点超时"},
+		{"tls", "请求超时", t1, time.Time{}, time.Time{}, "TLS 握手超时"},
+		{"header", "请求超时", t1, t2, time.Time{}, "响应头超时"},
+		{"passthrough", "连接被关闭，请核对节点协议和认证", t1, t2, t3, "连接被关闭"},
+		{"no-refine", "请求超时", t1, t2, t3, "请求超时"},
+	}
+	for _, c := range cases {
+		if got := refineTimeoutPhase(c.err, c.tlsStart, c.tlsDone, c.fb); !strings.Contains(got, c.want) {
+			t.Errorf("%s: got %q, want prefix %q", c.name, got, c.want)
+		}
 	}
 }

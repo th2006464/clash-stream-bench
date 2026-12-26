@@ -11,7 +11,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -33,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import com.csbench.app.bench.BenchViewModel
 import com.csbench.app.bench.Phase
 import com.csbench.app.bench.Format
+import com.csbench.app.data.SavedConfig
 import com.csbench.app.ui.components.PrimaryButton
 import com.csbench.app.ui.components.SectionCard
 import com.csbench.app.ui.components.SecondaryButton
@@ -51,6 +54,24 @@ fun ImportScreen(
     var showUrl by remember { mutableStateOf(false) }
     var pasteMode by remember { mutableStateOf(false) }
     var pasteText by remember { mutableStateOf("") }
+    var pendingDelete by remember { mutableStateOf<SavedConfig?>(null) }
+
+    pendingDelete?.let { cfg ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除已保存的配置") },
+            text = { Text("「${cfg.name}」的密文将从本机删除，删除后不可恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.deleteSavedConfig(cfg.id)
+                    pendingDelete = null
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("取消") }
+            },
+        )
+    }
 
     Column(
         Modifier
@@ -131,6 +152,46 @@ fun ImportScreen(
                         vm.importContent(pasteText)
                     },
                 )
+            }
+        }
+
+        if (st.savedConfigs.isNotEmpty()) {
+            SectionCard(Modifier.padding(top = 24.dp)) {
+                Text("已保存的配置", style = MaterialTheme.typography.headlineMedium)
+                Text(
+                    "经本机加密保存，点击直接导入，无需重新粘贴。删除后不可恢复。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                st.savedConfigs.forEach { cfg ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(cfg.name, style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "${Format.date(cfg.savedAtMs)} · ${cfg.nodeCount} 个可测节点 · ${Format.bytes(cfg.sizeBytes.toLong())}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = csColors().textSecondary,
+                            )
+                        }
+                        TextButton(
+                            onClick = { vm.loadSavedConfig(cfg.id) },
+                            enabled = !importing,
+                        ) {
+                            Text("导入")
+                        }
+                        IconButton(
+                            onClick = { pendingDelete = cfg },
+                            enabled = !importing,
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = "删除 ${cfg.name}")
+                        }
+                    }
+                }
             }
         }
 

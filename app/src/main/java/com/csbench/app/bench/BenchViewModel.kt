@@ -70,6 +70,8 @@ data class BenchUiState(
     val endedAt: Long = 0,
     val runNetwork: String = "",
     val runSources: BenchSettings? = null,
+    /** 已保存的订阅配置（仅元数据）。 */
+    val savedConfigs: List<SavedConfig> = emptyList(),
 ) {
     val budgetBytes: Long get() = settings.budgetMb * 1_000_000L
     val selectedTestable: List<NodeUi> get() = nodes.filter { it.selected && it.meta.supported }
@@ -104,6 +106,7 @@ class BenchViewModel(private val app: Application) : ViewModel() {
     private val bridge = BenchBridge()
     private var runJob: Job? = null
     private var resumeSignal: CompletableDeferred<Unit>? = null
+    private val savedStore = SavedConfigStore(app)
 
     // 所有队列状态在 Main 上变更。IO 层只返回一次测量结果。
     private var interruption = 0
@@ -145,7 +148,29 @@ class BenchViewModel(private val app: Application) : ViewModel() {
         viewModelScope.launch {
             SettingsStore.flow(app).collect { s -> _state.update { it.copy(settings = s) } }
         }
+        viewModelScope.launch { refreshSavedConfigs() }
         cm.registerDefaultNetworkCallback(monitor)
+    }
+
+    private suspend fun refreshSavedConfigs() {
+        val items = runCatching { savedStore.list() }.getOrDefault(emptyList())
+        _state.update { it.copy(savedConfigs = items) }
+    }
+
+    /** 从已保存配置直接导入；正文仅在内存解密。 */
+    fun loadSavedConfig(id: String) {
+        val entry = _state.value.savedConfigs.firstOrNull { it.id == id } ?: return
+        startImport("读取已保存配置…", entry.name) {
+            val text = savedStore.load(id) ?: error("已保存的配置无法解密，请重新导入后保存")
+            text to 0L
+        }
+    }
+
+    fun deleteSavedConfig(id: String) {
+        viewModelScope.launch {
+            runCatching { savedStore.delete(id) }
+            refreshSavedConfigs()
+        }
     }
 
     private fun pause(reason: String) {
@@ -192,19 +217,25 @@ class BenchViewModel(private val app: Application) : ViewModel() {
         }
     }
 
-    fun importFromUrl(url: String) = startImport("拉取订阅…") {
-        SubscriptionFetcher.fetch(url).getOrThrow()
+    fun importFromUrl(url: String) {
+        val host = runCatching { android.net.Uri.parse(url.trim()).host }.getOrNull()
+        startImport("拉取订阅…", host?.takeIf { it.isNotBlank() } ?: "订阅") {
+            SubscriptionFetcher.fetch(url).getOrThrow()
+        }
     }
 
-    fun importContent(text: String) = startImport("解析节点…") { text to 0L }
+    fun importContent(text: String) = startImport("解析节点…", "粘贴的配置") { text to 0L }
 
-    fun importFile(uri: android.net.Uri) = startImport("读取文件…") {
-        val content = app.contentResolver.openInputStream(uri)?.use { SubscriptionFetcher.readSubscription(it) }
-            ?: error("无法打开所选文件")
-        content.first to 0L
+    fun importFile(uri: android.net.Uri) {
+        val label = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "本地文件"
+        startImport("读取文件…", label) {
+            val content = app.contentResolver.openInputStream(uri)?.use { SubscriptionFetcher.readSubscription(it) }
+                ?: error("无法打开所选文件")
+            content.first to 0L
+        }
     }
 
-    private fun startImport(note: String, load: suspend () -> Pair<String, Long>) {
+    private fun startImport(note: String, label: String, load: suspend () -> Pair<String, Long>) {
         if (_state.value.phase is Phase.Importing || runJob?.isCompleted == false) return
         _state.update {
             it.copy(imported = false, nodes = emptyList(), results = emptyMap(),
@@ -227,6 +258,14 @@ class BenchViewModel(private val app: Application) : ViewModel() {
                     _state.update { it.copy(phase = Phase.Finished("没有可测节点，$reason")) }
                 } else {
                     _state.update { it.copy(imported = true, nodes = nodes, phase = Phase.Idle) }
+                    // 导入成功即保存（可在设置关闭），避免每次重新导入。
+                    // 保存失败不影响本轮导入，只跳过。
+                    if (_state.value.settings.autoSaveConfigs) {
+                        runCatching {
+                            savedStore.save(text, label, nodes.count { it.meta.supported })
+                        }
+                        refreshSavedConfigs()
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e

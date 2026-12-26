@@ -237,6 +237,12 @@ func (s *Session) Import(content string) (int64, error) {
 		case !supportedProtocols[proto]:
 			n.reason = "协议未验收（白名单：" + protoWhitelistFmt + "）"
 		default:
+			// kcptun 插件必须经 UDP 入口建流，而本应用拨号器仅支持 TCP，
+			// 运行期必然失败；导入期直接说明，避免误判为节点不可用。
+			if plugin, _ := m["plugin"].(string); strings.EqualFold(strings.TrimSpace(plugin), "kcptun") {
+				n.reason = "kcptun 插件依赖 UDP，本应用仅支持 TCP 测量"
+				break
+			}
 			if reason := validateServer(m); reason != "" {
 				n.reason = reason
 				break
@@ -377,6 +383,24 @@ func trimErr(err error) string {
 		return "数据传输中断"
 	default:
 		return "请求失败，请检查节点或测试源"
+	}
+}
+
+// refineTimeoutPhase 把「请求超时」按 httptrace 事件细化到阶段，帮助区分
+// 节点建连失败、隧道协商失败与目标站无响应。时间戳为空表示该阶段未开始/未完成。
+func refineTimeoutPhase(err string, tlsStart, tlsDone, firstByte time.Time) string {
+	if err != "请求超时" {
+		return err
+	}
+	switch {
+	case tlsStart.IsZero():
+		return "连接节点超时：节点无响应或不可达"
+	case tlsDone.IsZero():
+		return "TLS 握手超时：节点可达但隧道协商无响应（常见于协议参数或时间不同步）"
+	case firstByte.IsZero():
+		return "响应头超时：隧道已建立但目标站无响应"
+	default:
+		return err
 	}
 }
 
@@ -539,7 +563,7 @@ func (s *Session) RunLatency(i int64, testURL string, timeoutMs, attempts int64)
 					smp.TlsMs = tlsDone.Sub(tlsStart).Milliseconds()
 				}
 			} else {
-				smp.Err = trimErr(derr)
+				smp.Err = refineTimeoutPhase(trimErr(derr), tlsStart, tlsDone, firstByte)
 			}
 		} else {
 			smp.Err = trimErr(err)
